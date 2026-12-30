@@ -34,6 +34,7 @@ export const FAKE_VOICES = {
 			defaultLanguage: "en",
 		},
 	],
+	heard: [{ id: "vi", name: "Tiếng Việt" }],
 	default: { engine: "supertonic", voice: "supertonic-F1", language: "en" },
 };
 

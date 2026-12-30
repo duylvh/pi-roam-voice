@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/engine", "crates/server"]
+exclude = ["crates/tinyasr"]
 resolver = "2"
 
 [profile.release]

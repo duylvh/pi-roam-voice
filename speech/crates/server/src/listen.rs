@@ -1,7 +1,7 @@
 //! `WS /listen`: microphone audio in, each utterance's text out. `Finals` (a connection's texts in the order spoken) and
 //! `parse_silence` serve the rooms too.
 
-use crate::api::{number, refuse, App};
+use crate::api::{number, refuse, resolve_heard, App};
 use crate::segmenter::{Event, Segmenter, MAX_SILENCE, MIN_SILENCE, RATE};
 use crate::socket::{self, Bounds, Out};
 use crate::speech::{Decoder, Speech, NOT_READY};
@@ -10,6 +10,7 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use serde_json::{json, Value};
+use speech_engine::Heard;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,22 +42,51 @@ pub fn samples(data: &[u8]) -> Vec<f32> {
 /// A connection's decodes: their texts go out in the order spoken, even when a later one is done first.
 pub struct Finals {
     decoder: Decoder,
+    speech: Arc<Speech>,
+    out: Arc<Out>,
     order: mpsc::UnboundedSender<(Instant, JoinHandle<anyhow::Result<String>>)>,
 }
 
 impl Finals {
     pub fn new(speech: Arc<Speech>, out: Arc<Out>) -> Self {
+        let (decoder, told) = (Decoder::new(speech.clone()), out.clone());
         let (order, mut texts) = mpsc::unbounded_channel::<(Instant, JoinHandle<anyhow::Result<String>>)>();
         tokio::spawn(async move {
             while let Some((started, text)) = texts.recv().await {
-                match text.await {
-                    Ok(Ok(text)) => out.json(json!({ "type": "final", "text": text, "ms": started.elapsed().as_millis() as u64 })),
-                    Ok(Err(error)) => eprintln!("listen: {error:#}"),
-                    Err(error) => eprintln!("listen: {error}"),
-                }
+                // Every utterance gets its final, also one that failed: a client counts on it.
+                let text = text.await.unwrap_or_else(|error| Err(error.into())).unwrap_or_else(|error| {
+                    failed(&told, &error);
+                    String::new()
+                });
+                told.json(json!({ "type": "final", "text": text, "ms": started.elapsed().as_millis() as u64 }));
             }
         });
-        Finals { decoder: Decoder::new(speech), order }
+        Finals { decoder, speech, out, order }
+    }
+
+    pub fn heard(&self) -> Option<&'static Heard> {
+        self.decoder.heard
+    }
+
+    /// Loads the recognizer; `ready` once it is there.
+    pub fn prepare(&self, ready: Option<Value>) {
+        let (speech, out, heard) = (self.speech.clone(), self.out.clone(), self.decoder.heard);
+        tokio::spawn(async move {
+            match (speech.prepare(heard).await, ready) {
+                (Ok(()), Some(message)) => out.json(message),
+                (Ok(()), None) => {}
+                (Err(error), _) => failed(&out, &error),
+            }
+        });
+    }
+
+    /// `{"type": "hear", "language"}`: the language spoken from here on.
+    pub fn hear(&mut self, body: &Value) -> Result<(), String> {
+        let heard = resolve_heard(body.get("language"))?;
+        self.decoder.forget();
+        self.decoder.heard = heard;
+        self.prepare(Some(json!({ "type": "hear", "language": heard.map(|heard| heard.id) })));
+        Ok(())
     }
 
     pub fn pause(&mut self, samples: Vec<f32>) {
@@ -70,6 +100,11 @@ impl Finals {
     pub fn forget(&mut self) {
         self.decoder.forget();
     }
+}
+
+fn failed(out: &Out, error: &anyhow::Error) {
+    eprintln!("listen: {error:#}");
+    out.json(json!({ "type": "error", "code": "recognizer_failed", "message": format!("Speech recognition failed: {error:#}") }));
 }
 
 pub async fn handle(State(app): State<Arc<App>>, Query(query): Query<HashMap<String, String>>, upgrade: WebSocketUpgrade) -> Response {
@@ -86,6 +121,7 @@ pub async fn handle(State(app): State<Arc<App>>, Query(query): Query<HashMap<Str
         let out = Out::new(Bounds::NONE);
         let mut messages = socket::run(socket, out.clone());
         let mut finals = Finals::new(app.speech.clone(), out.clone());
+        finals.prepare(None);
         out.json(json!({ "type": "ready", "sampleRate": RATE, "silence": rounded(segmenter.silence()) }));
         let mut last = Instant::now();
         let mut stall = tokio::time::interval(Duration::from_millis(200));
@@ -141,6 +177,11 @@ fn command(text: &str, segmenter: &mut Segmenter, finals: &mut Finals, out: &Out
             finals.forget();
             if speaking {
                 out.json(json!({ "type": "speech_end" }));
+            }
+        }
+        Some("hear") => {
+            if let Err(message) = finals.hear(&body) {
+                out.json(json!({ "type": "error", "code": "invalid_config", "message": message }));
             }
         }
         Some("vad") => match parse_silence(body.get("silence")) {

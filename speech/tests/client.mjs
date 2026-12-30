@@ -93,8 +93,8 @@ async function speak(body) {
 }
 
 /** `text` said by the server, as 16 kHz PCM16. */
-async function said(text, voice = "supertonic-M1") {
-	const wav = (await speak({ text, voice })).data;
+async function said(text, voice = "supertonic-M1", language = "en") {
+	const wav = (await speak({ text, voice, language })).data;
 	const view = new DataView(wav.buffer);
 	const rate = view.getUint32(24, true);
 	const samples = (wav.length - 44) / 2;
@@ -417,6 +417,26 @@ const tests = {
 		assert.equal((await fresh.until("welcome")).tts.voice, "supertonic-F1");
 		await fresh.close();
 	},
+};
+/** A chosen language: TinyASR, its pack downloaded when it is missing; and Parakeet again without one. */
+tests.hear = async () => {
+	const { heard } = await (await fetch(`${url}/voices`, { headers })).json();
+	assert.ok(heard.some(({ id }) => id === "vi"));
+	const client = room(`p2-hear-${process.pid}`, "anna", "owner");
+	await client.pick("welcome");
+	client.send({ type: "hear", language: "xx" });
+	assert.equal((await client.pick("error")).code, "invalid_config");
+	client.send({ type: "hear", language: "vi" });
+	assert.equal((await client.pick("hear", 300_000)).language, "vi");
+	await talk(client, joined(quiet(0.5), await said("Hôm nay trời rất đẹp.", "supertonic-F1", "vi"), quiet(2)));
+	record.heard = (await client.pick("final")).text;
+	assert.match(record.heard.normalize("NFC").toLowerCase(), /hôm nay|trời|đẹp/);
+	client.send({ type: "hear", language: null });
+	assert.equal((await client.pick("hear")).language, null);
+	await talk(client, joined(quiet(0.5), await said("Open the settings page."), quiet(2)));
+	const { text } = await client.pick("final");
+	assert.ok(like(text, "open the settings page"), text);
+	await client.close();
 };
 /** A listener that takes nothing is closed, and the room goes on for the others. */
 tests.stalled = async () => {

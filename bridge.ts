@@ -25,7 +25,7 @@ import { voicePlugin } from "./plugin.ts";
 import { usableSpeech, withToken } from "./speech.ts";
 
 /** A browser's text commands the room takes (anything else is dropped): p2's voice protocol, the owner's. */
-const COMMANDS = new Set(["reset", "vad", "config", "speak", "cancel"]);
+const COMMANDS = new Set(["reset", "vad", "config", "speak", "cancel", "hear"]);
 
 /** The largest frame the page sends: 16 kHz PCM16 microphone frames are a few KB; a second of preroll 16 KB. */
 const MAX_PAYLOAD = 64 * 1024;

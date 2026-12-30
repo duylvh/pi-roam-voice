@@ -28,8 +28,8 @@ import {
 	useRef,
 	useSyncExternalStore,
 } from "react";
-import { resolved } from "./choice.ts";
-import { PausePreference, VoiceMode, VoicePreference, VoiceService, type Voices } from "./contract.ts";
+import { heardOf, resolved } from "./choice.ts";
+import { HeardPreference, PausePreference, VoiceMode, VoicePreference, VoiceService, type Voices } from "./contract.ts";
 import { MicIcon, MicOffIcon } from "./icons.tsx";
 import { messages } from "./messages.ts";
 import { sendLog } from "./page-fetch.ts";
@@ -184,8 +184,9 @@ function VoiceControl({
 	const sheet = useSheet();
 	const [choice] = usePreference(VoicePreference);
 	const [pause] = usePreference(PausePreference);
+	const [heard] = usePreference(HeardPreference);
 	const voices = serviceHeld?.data.voices ?? null;
-	const engine = useVoiceEngine({ session, conversation, feed, serviceHeld, voices, choice, mode, ready });
+	const engine = useVoiceEngine({ session, conversation, feed, serviceHeld, voices, choice, heard, mode, ready });
 	const key = `${session}#${conversation}`;
 
 	// The person's pause reaches the room (again after each welcome: the engine keeps it).
@@ -349,6 +350,7 @@ type EngineInputs = {
 	readonly serviceHeld: Held<typeof VoiceService, typeof SERVICE_READ> | undefined;
 	readonly voices: Voices | null;
 	readonly choice: Parameters<typeof resolved>[1];
+	readonly heard: string | null;
 	readonly mode: Held<typeof VoiceMode>["can"]["send"];
 	/** The speech server can be used. */
 	readonly ready: boolean;
@@ -366,6 +368,7 @@ function useVoiceEngine({
 	serviceHeld,
 	voices,
 	choice,
+	heard,
 	mode,
 	ready,
 }: EngineInputs): VoiceEngine {
@@ -376,9 +379,9 @@ function useVoiceEngine({
 	const { overlap: ask } = useAction(serviceHeld);
 	const { overlap: switchRun } = useAction(mode);
 	// What the engine reads when it acts (after the commit): the latest of each.
-	const now = useRef({ feed, serviceHeld, voices, choice, run, ask, mode, switchRun });
+	const now = useRef({ feed, serviceHeld, voices, choice, heard, run, ask, mode, switchRun });
 	useLayoutEffect(() => {
-		now.current = { feed, serviceHeld, voices, choice, run, ask, mode, switchRun };
+		now.current = { feed, serviceHeld, voices, choice, heard, run, ask, mode, switchRun };
 	});
 	const engine = useMemo(
 		() =>
@@ -394,7 +397,11 @@ function useVoiceEngine({
 					},
 				},
 				() => chatOf(now.current.feed, now.current.run),
-				() => resolved(now.current.voices, now.current.choice),
+				() => {
+					const { voices, choice, heard } = now.current;
+					const known = heardOf(voices, heard);
+					return { ...resolved(voices, choice), ...(known === undefined ? {} : { heard: known }) };
+				},
 				() => {
 					changed();
 					live.changed();
@@ -441,6 +448,8 @@ function useVoiceEngine({
 	// The person's voice reaches the room.
 	// biome-ignore lint/correctness/useExhaustiveDependencies: the engine reads the voice through `now`.
 	useEffect(() => engine.voiceChanged(), [engine, voices, choice]);
+	// biome-ignore lint/correctness/useExhaustiveDependencies: the engine reads the language through `now`.
+	useEffect(() => engine.heardChanged(), [engine, voices, heard]);
 	// The worker's switch follows the engine: on while it runs (set again for a new object: a worker that started
 	// again forgot it), off when it stops; its language, the voice's.
 	const running = engine.running;

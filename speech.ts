@@ -212,6 +212,7 @@ export function voicesOf(answer: unknown): Voices | null {
 	type Named = { id?: unknown; name?: unknown }[];
 	const value = answer as {
 		engines?: { voices?: Named; languages?: Named }[];
+		heard?: Named;
 		default?: { voice?: unknown; language?: unknown };
 	} | null;
 	const [engine] = Array.isArray(value?.engines) ? value.engines : [];
@@ -222,6 +223,7 @@ export function voicesOf(answer: unknown): Voices | null {
 	return {
 		voices: named(engine.voices),
 		languages: named(engine.languages),
+		...(Array.isArray(value?.heard) ? { heard: named(value.heard) } : {}),
 		defaultVoice: voice,
 		defaultLanguage: language,
 	};

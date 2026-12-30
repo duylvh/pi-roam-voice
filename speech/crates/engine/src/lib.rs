@@ -1,5 +1,7 @@
 //! The inference behind the speech server: text to speech (Supertonic 3) and speech to text (Parakeet TDT 0.6B v3).
 //!
+//! Or speech to text with TinyASR, in one chosen language (`HEARD`, `load_heard`).
+//!
 //! The server knows only this file: `MODELS` (what to download), `load_tts`, `load_stt` and the two traits. It splits
 //! text into sentences, puts the pause between them, serializes requests, and decides when models load and unload.
 //! An implementation does one sentence or one utterance at a time, as fast as it can.
@@ -25,6 +27,9 @@ mod pool;
 mod simd;
 mod supertonic;
 mod text;
+mod tiny;
+
+pub use tiny::{load as load_heard, Heard, HEARD};
 
 /// One sentence to say.
 pub struct Sentence<'a> {

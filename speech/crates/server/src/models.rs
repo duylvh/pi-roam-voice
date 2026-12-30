@@ -116,6 +116,14 @@ impl Models {
         });
     }
 
+    /// Has `files` in the folder too, downloading what is missing. Blocking.
+    pub fn need(&self, files: &[&'static ModelFile]) -> Result<()> {
+        if files.iter().all(|file| self.whole(file)) {
+            return Ok(());
+        }
+        Self::of(self.dir.clone(), files.to_vec(), &[]).fetch_all()
+    }
+
     fn fetch_all(&self) -> Result<()> {
         fs::create_dir_all(&self.dir).with_context(|| format!("making {}", self.dir.display()))?;
         let lock = File::create(self.dir.join(".download.lock"))?;

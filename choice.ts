@@ -33,6 +33,11 @@ export function resolved(voices: Voices | null | undefined, choice: VoiceChoice 
 	};
 }
 
+/** The language to hear, while the server has it: else Parakeet (`undefined`). */
+export function heardOf(voices: Voices | null | undefined, heard: string | null): string | undefined {
+	return voices?.heard?.find(({ id }) => id === heard)?.id;
+}
+
 /** The languages for the picker: English and Deutsch first, then the server's order. */
 export function languagesOf(voices: Voices | null): { id: string; name: string }[] {
 	const all = voices?.languages ?? [];

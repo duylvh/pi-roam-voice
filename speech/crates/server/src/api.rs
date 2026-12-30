@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
-use speech_engine::{LANGUAGES, SAMPLE_RATE, VOICES};
+use speech_engine::{Heard, HEARD, LANGUAGES, SAMPLE_RATE, VOICES};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
@@ -76,6 +76,7 @@ fn voices() -> Value {
             "languages": list(LANGUAGES, ""),
             "defaultLanguage": LANGUAGES[0].0,
         }],
+        "heard": HEARD.iter().map(|heard| json!({ "id": heard.id, "name": heard.name })).collect::<Vec<_>>(),
         "default": { "engine": ENGINE, "voice": voice_id(VOICES[0].0), "language": LANGUAGES[0].0 },
     })
 }
@@ -122,6 +123,12 @@ pub fn resolve_language(value: Option<&Value>) -> Result<&'static str, String> {
             known.map(|(code, _)| *code).ok_or_else(|| format!("unknown language {shown} for engine {ENGINE}"))
         }
     }
+}
+
+/// The language somebody speaks, one of `/voices`' `heard`; none for null or "": Parakeet.
+pub fn resolve_heard(value: Option<&Value>) -> Result<Option<&'static Heard>, String> {
+    let Some(id) = given(value) else { return Ok(None) };
+    HEARD.iter().find(|heard| heard.id == id).map(Some).ok_or_else(|| format!("unknown language to hear: {id}"))
 }
 
 /// A number, or a text that is one.

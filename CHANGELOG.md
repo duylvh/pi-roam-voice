@@ -1,3 +1,16 @@
+## [0.2.1-tinyasr.1]
+
+### Added
+
+- **Language you speak** (Your settings → Voice): speech in a chosen language is heard by TinyASR, 78 languages and
+  scripts, Vietnamese, Chinese, Japanese and Arabic among them. A language's pack, about 35 MB, is downloaded the first time
+  it is spoken. Automatic, the default, stays Parakeet.
+
+### Fixed
+
+- An utterance the speech server fails to decode no longer holds back every message after it.
+- A one-character answer in a script without capitals ("是", "네") is sent, not taken for noise.
+
 ## [0.2.1]
 
 ### Fixed

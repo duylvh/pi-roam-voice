@@ -4,6 +4,8 @@ Speech to text and text to speech on this machine, as one executable: no Python,
 (the folder above) ships it for six systems and runs it.
 
 - **Speech to text:** Silero VAD 6.3 and Parakeet TDT 0.6B v3 (25 European languages).
+- **Or, for a chosen language:** TinyASR by Telegram (78 languages and scripts). A language's pack, 29 to 38 MB, is
+  downloaded when somebody first speaks it.
 - **Text to speech:** Supertonic 3 (10 voices, 31 languages).
 - **Models** are downloaded once into a data folder, about 1.1 GB, each file checked against its SHA-256; a download
   that broke goes on where it stopped.
@@ -89,13 +91,18 @@ Every request needs `Authorization: Bearer $VOICE_TOKEN`, but `GET /health`.
 | | |
 | --- | --- |
 | `GET /health` | `{"ok": true, "server": "pi-speech", "version", "api"}`, without the token. `api` counts up when an older client would no longer do |
-| `GET /voices` | the engine, its voices (`supertonic-F1`, the default, to `supertonic-M5`) and languages |
+| `GET /voices` | the engine, its voices (`supertonic-F1`, the default, to `supertonic-M5`) and languages; `heard`: the languages TinyASR hears |
 | `POST /speak` | `{"text", "voice"?, "engine"?, "speed"?, "language"?}` to `audio/wav`, 44.1 kHz mono; `speed` 0.5 to 2 (1.05); at most 2000 characters |
 | `WS /speak/stream` | the same requests in order, streamed while they are made; can be cancelled |
 | `WS /listen[?silence=]` | 16 kHz mono PCM16 in; `speech_start`, `speech_end`, `final` out |
 | `WS /room[?silence=]` | a voice room: one owner whose speech everyone hears, microphones relayed, interim texts |
 | `GET /models` | `{"state": "missing" \| "downloading" \| "ready" \| "failed", "done", "total", "error"}`, bytes |
 | `POST /models/download` | starts the download (`202`, then as `GET /models`) |
+
+**`hear`**, to `/listen` and `/room`: `{"type": "hear", "language"}`, one of `heard`'s ids, for this connection's
+microphone from the next utterance on; `null`: Parakeet, the default, which finds out among its 25 languages. The answer,
+`hear {language}`, comes once the recognizer is loaded, its pack downloaded first when it is missing; what is said
+meanwhile waits for it. An utterance that can't be decoded gets `error {code: "recognizer_failed"}` and an empty `final`.
 
 Without models `/listen` and `/room` answer 503 `{"code": "not_ready"}` and `/speak` fails with a message.
 
@@ -130,7 +137,9 @@ Settings from the environment: `VOICE_VAD_THRESHOLD` (0.5), `VOICE_VAD_SILENCE` 
 
 ## Code
 
-- `crates/engine`: the models, Supertonic's from ONNX files (`onnx.rs`), Parakeet's from a GGUF file (`gguf.rs`). The server knows `src/lib.rs` only: say a sentence, transcribe samples.
+- `crates/engine`: the models, Supertonic's from ONNX files (`onnx.rs`), Parakeet's from a GGUF file (`gguf.rs`); `tiny.rs`: TinyASR's
+  languages and packs. The server knows `src/lib.rs` only: say a sentence, transcribe samples.
+- `crates/tinyasr`: TinyASR's own source, unchanged ([VENDORED.md](crates/tinyasr/VENDORED.md)).
 - `crates/server`: everything else. `segmenter.rs` cuts utterances, `vad.rs` hears speech, `speech.rs` loads, unloads and
   decodes ahead, `rooms.rs`, `listen.rs`, `stream.rs` and `api.rs` serve, `socket.rs` is one client's queue, `models.rs`
   downloads.

@@ -38,5 +38,5 @@ const FILES: Readonly<Record<string, Omit<Download, "url">>> = {
 /** Where file `name` is fetched and what it must be; none for a system there is no file for. */
 export function downloadOf(name: string): Download | undefined {
 	const file = Object.hasOwn(FILES, name) ? FILES[name] : undefined;
-	return file && { url: `https://raw.githubusercontent.com/badlogic/pi-roam-voice/${COMMIT}/bin/${name}`, ...file };
+	return file && { url: `https://raw.githubusercontent.com/duylvh/pi-roam-voice/${COMMIT}/bin/${name}`, ...file };
 }

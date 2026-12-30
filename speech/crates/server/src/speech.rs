@@ -10,9 +10,10 @@ use crate::models::Models;
 use crate::segmenter::{Segmenter, Settings};
 use crate::text::sentences;
 use anyhow::{ensure, Context, Result};
-use speech_engine::{Sentence, Stt, Tts, SAMPLE_RATE};
+use speech_engine::{Heard, Sentence, Stt, Tts, SAMPLE_RATE};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex as FairMutex, Semaphore};
 
@@ -44,15 +45,27 @@ impl<T: ?Sized> Slot<T> {
         Ok(slot.clone().unwrap())
     }
 
+    /// Drops the engine, unless it is being loaded now.
     fn clear(&self) -> bool {
-        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take().is_some()
+        match self.0.try_lock() {
+            Ok(mut slot) => slot.take().is_some(),
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().take().is_some(),
+            Err(TryLockError::WouldBlock) => false,
+        }
+    }
+
+    fn loaded(&self) -> Option<Arc<T>> {
+        self.0.try_lock().ok()?.clone()
     }
 }
 
 pub struct Speech {
     pub models: Arc<Models>,
     tts: Slot<dyn Tts>,
+    /// Parakeet, for whoever chose no language.
     stt: Slot<dyn Stt>,
+    /// TinyASR, by the language's id.
+    heard: Mutex<HashMap<&'static str, Arc<Slot<dyn Stt>>>>,
     /// One utterance at a time, in the order asked.
     speaking: FairMutex<()>,
     finals: Semaphore,
@@ -84,6 +97,7 @@ impl Speech {
             models,
             tts: Slot(Mutex::new(None)),
             stt: Slot(Mutex::new(None)),
+            heard: Mutex::default(),
             speaking: FairMutex::new(()),
             finals: Semaphore::new(2),
             interims: Semaphore::new(1),
@@ -111,26 +125,49 @@ impl Speech {
         self.tts.get(|| timed("voice", || speech_engine::load_tts(&self.models.dir)))
     }
 
-    fn stt(&self) -> Result<Arc<dyn Stt>> {
+    /// The recognizer of the language `heard`, its pack downloaded when it is missing; Parakeet without one.
+    fn stt(&self, heard: Option<&'static Heard>) -> Result<Arc<dyn Stt>> {
         ensure!(self.models.ready(), NOT_READY);
         self.touch();
-        self.stt.get(|| timed("recognizer", || speech_engine::load_stt(&self.models.dir)))
+        let Some(heard) = heard else {
+            return self.stt.get(|| timed("recognizer", || speech_engine::load_stt(&self.models.dir)));
+        };
+        let slot = self.heard.lock().unwrap().entry(heard.id).or_insert_with(|| Arc::new(Slot(Mutex::new(None)))).clone();
+        slot.get(|| {
+            self.models.need(&heard.files())?;
+            timed(&format!("recognizer ({})", heard.id), || speech_engine::load_heard(&self.models.dir, heard))
+        })
     }
 
-    /// Notes a connection and loads the models for it.
+    /// The recognizers loaded now.
+    fn recognizers(&self) -> Vec<Arc<dyn Stt>> {
+        let heard = self.heard.lock().unwrap();
+        std::iter::once(&self.stt).chain(heard.values().map(|slot| &**slot)).filter_map(Slot::loaded).collect()
+    }
+
+    /// Loads the recognizer somebody is about to need.
+    pub async fn prepare(self: &Arc<Self>, heard: Option<&'static Heard>) -> Result<()> {
+        let speech = self.clone();
+        tokio::task::spawn_blocking(move || speech.stt(heard).map(drop)).await?
+    }
+
+    fn unload(&self) -> bool {
+        let heard = self.heard.lock().unwrap().values().fold(false, |any, slot| any | slot.clear());
+        // `|`: all.
+        self.tts.clear() | self.stt.clear() | heard
+    }
+
+    /// Notes a connection and loads the voice for it; its recognizer is loaded once it is known which (`prepare`).
     pub fn connect(self: &Arc<Self>) -> User {
         self.users.fetch_add(1, Ordering::SeqCst);
         self.touch();
         if self.models.ready() {
-            for part in [true, false] {
-                let speech = self.clone();
-                tokio::task::spawn_blocking(move || {
-                    let result = if part { speech.tts().map(drop) } else { speech.stt().map(drop) };
-                    if let Err(error) = result {
-                        eprintln!("speech: {error:#}");
-                    }
-                });
-            }
+            let speech = self.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Err(error) = speech.tts() {
+                    eprintln!("speech: {error:#}");
+                }
+            });
         }
         User(self.clone())
     }
@@ -144,8 +181,7 @@ impl Speech {
             if self.users.load(Ordering::SeqCst) == 0 {
                 if quiet > self.idle {
                     let _turn = self.speaking.lock().await;
-                    // `|`: both.
-                    if self.tts.clear() | self.stt.clear() {
+                    if self.unload() {
                         give_back();
                         eprintln!("speech: models unloaded after {} s without use", quiet.as_secs());
                     }
@@ -156,7 +192,9 @@ impl Speech {
                 let _turn = self.speaking.lock().await;
                 let _ = tokio::task::spawn_blocking(move || -> Result<()> {
                     let used = *speech.used.lock().unwrap();
-                    speech.stt()?.transcribe(&[0.0; 8_000], &AtomicBool::new(false))?;
+                    for stt in speech.recognizers() {
+                        stt.transcribe(&[0.0; 8_000], &AtomicBool::new(false))?;
+                    }
                     let hello = Sentence { text: "Yes.", voice: speech_engine::VOICES[0].0, speed: 1.0, language: "en", seed: None };
                     speech.tts()?.say(&hello, &AtomicBool::new(false), &mut |_| {})?;
                     *speech.used.lock().unwrap() = used;
@@ -199,21 +237,23 @@ impl Speech {
         .await?
     }
 
-    async fn decode(self: &Arc<Self>, samples: Arc<Vec<f32>>, turns: &Semaphore) -> Result<String> {
+    async fn decode(self: &Arc<Self>, samples: Arc<Vec<f32>>, heard: Option<&'static Heard>, turns: &Semaphore) -> Result<String> {
         let _turn = turns.acquire().await?;
         let speech = self.clone();
-        tokio::task::spawn_blocking(move || speech.stt()?.transcribe(&samples, &AtomicBool::new(false))).await??.context("no text")
+        tokio::task::spawn_blocking(move || speech.stt(heard)?.transcribe(&samples, &AtomicBool::new(false))).await??.context("no text")
     }
 
     /// The text of an utterance still in progress.
-    pub async fn interim(self: &Arc<Self>, samples: Vec<f32>) -> Result<String> {
-        self.decode(Arc::new(samples), &self.interims).await
+    pub async fn interim(self: &Arc<Self>, samples: Vec<f32>, heard: Option<&'static Heard>) -> Result<String> {
+        self.decode(Arc::new(samples), heard, &self.interims).await
     }
 }
 
 /// Decodes one connection's utterances, ahead of their end where a pause allows it.
 pub struct Decoder {
     speech: Arc<Speech>,
+    /// The language spoken; `None`: Parakeet finds out.
+    pub heard: Option<&'static Heard>,
     ahead: Option<Ahead>,
 }
 
@@ -227,7 +267,7 @@ struct Ahead {
 
 impl Decoder {
     pub fn new(speech: Arc<Speech>) -> Self {
-        Decoder { speech, ahead: None }
+        Decoder { speech, heard: None, ahead: None }
     }
 
     /// A pause: decodes `samples` now, in case they turn out to be the whole utterance.
@@ -238,12 +278,13 @@ impl Decoder {
         }
         let samples = Arc::new(samples);
         let (stop, started) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let heard = self.heard;
         let (speech, audio, stopped, begun) = (self.speech.clone(), samples.clone(), stop.clone(), started.clone());
         let text = tokio::spawn(async move {
             let _turn = speech.aheads.acquire().await?;
             begun.store(true, Ordering::SeqCst);
             let engine = speech.clone();
-            tokio::task::spawn_blocking(move || engine.stt()?.transcribe(&audio, &stopped)).await?
+            tokio::task::spawn_blocking(move || engine.stt(heard)?.transcribe(&audio, &stopped)).await?
         });
         self.ahead = Some(Ahead { samples, stop, started, text });
     }
@@ -264,7 +305,8 @@ impl Decoder {
             return tokio::spawn(async move { ahead.text.await??.context("the decode was stopped") });
         }
         self.forget();
-        tokio::spawn(async move { speech.decode(Arc::new(samples), &speech.finals).await })
+        let heard = self.heard;
+        tokio::spawn(async move { speech.decode(Arc::new(samples), heard, &speech.finals).await })
     }
 }
 

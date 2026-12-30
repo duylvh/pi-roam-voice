@@ -7,7 +7,9 @@ export type RoomCommand =
 	| { type: "vad"; silence: number }
 	| { type: "config"; voice?: string; speed?: number; language?: string }
 	| { type: "speak"; id: string; text: string }
-	| { type: "cancel"; id?: string };
+	| { type: "cancel"; id?: string }
+	/** The language this person speaks (null: found out), from the next utterance on. */
+	| { type: "hear"; language: string | null };
 
 /** The longest text one speech request synthesizes. */
 export const MAX_SPEAK_TEXT = 2000;
@@ -36,6 +38,8 @@ export type RoomEvent =
 	| { type: "speak_ack"; id: string; duplicate: boolean }
 	/** This connection's pause was set (from its next utterance on). */
 	| { type: "vad"; silence: number }
+	/** The recognizer of this connection's language is loaded. */
+	| { type: "hear"; language: string | null }
 	| { type: "tts_start"; id: string; voice: string; sampleRate: number; language?: string }
 	| { type: "tts_done"; id: string; cancelled: boolean }
 	| { type: "tts_error"; id: string; code: string; message: string }

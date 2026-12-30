@@ -50,10 +50,15 @@ export const VoiceId = str({ min: 1, max: 64, pattern: "^[A-Za-z0-9_-]+$" });
 /** A language: the service's ISO 639-1 code ("en", "de"), a BCP 47 tag accepted too ("pt-BR"). */
 export const Language = str({ min: 2, max: 20, pattern: "^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8}){0,3}$" });
 
+/** A language somebody speaks, by the speech server's id for it ("vi", "zh-Hans"). */
+export const HeardLanguage = str({ min: 2, max: 20, pattern: "^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8}){0,3}$" });
+
 /** The speech server's voices and languages, with its defaults. */
 export const Voices = obj({
 	voices: arr(obj({ id: str(), name: str() })),
 	languages: arr(obj({ id: str(), name: str() })),
+	/** The languages it hears with TinyASR, once chosen; none for a server that has only Parakeet. */
+	heard: opt(arr(obj({ id: str(), name: str() }))),
 	defaultVoice: str(),
 	defaultLanguage: str(),
 });
@@ -237,6 +242,13 @@ export const VoiceMode = voicePlugin.remote("mode", {
 export const VoicePreference = voicePlugin.preference<VoiceChoice | null>("voice", {
 	version: 1,
 	schema: union([VoiceChoice, nul()]),
+	default: null,
+});
+
+/** The language the person speaks, heard with TinyASR; null: Parakeet, which finds out among its 25. */
+export const HeardPreference = voicePlugin.preference<string | null>("heard", {
+	version: 1,
+	schema: union([HeardLanguage, nul()]),
 	default: null,
 });
 

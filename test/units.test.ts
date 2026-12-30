@@ -5,12 +5,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { isCommand, roomOf } from "../bridge.ts";
-import { languagesOf, resolved } from "../choice.ts";
+import { heardOf, languagesOf, resolved } from "../choice.ts";
 import { downloadOf } from "../executables.ts";
 import { executableName } from "../own-process.ts";
 import { setupOf, voicesOf, whereOf } from "../speech.ts";
 import { microphoneError } from "../voice/engine.ts";
-import { Interruption, isEcho } from "../voice/interruption.ts";
+import { Interruption, isEcho, meaningful } from "../voice/interruption.ts";
 import { setVoice, VOICE_PROMPT, voicePrompt, voiceSection } from "../worker.ts";
 import { FAKE_VOICES } from "./fake-speech.ts";
 
@@ -30,6 +30,7 @@ describe("the bridge", () => {
 			{ type: "config", voice: "supertonic-F1", speed: 1 },
 			{ type: "speak", id: "a-0", text: "Hello." },
 			{ type: "cancel" },
+			{ type: "hear", language: "vi" },
 		])
 			assert.ok(isCommand(JSON.stringify(command)), command.type);
 		assert.equal(isCommand(JSON.stringify({ type: "speak", id: "a-0", text: "x".repeat(2001) })), false);
@@ -50,6 +51,24 @@ describe("the service's voices", () => {
 		assert.deepEqual([voices?.defaultVoice, voices?.defaultLanguage], ["supertonic-F1", "en"]);
 		for (const other of [null, { nothing: true }, { engines: [] }, { engines: [{ voices: [] }], default: {} }])
 			assert.equal(voicesOf(other), null);
+	});
+
+	it("hears a chosen language while the server has it, else as before", () => {
+		const voices = voicesOf(FAKE_VOICES);
+		assert.deepEqual(
+			["vi", "xx", null].map((heard) => heardOf(voices, heard)),
+			["vi", undefined, undefined],
+		);
+		// A pi-speech with Parakeet only, or not answered yet.
+		const { heard: _, ...older } = FAKE_VOICES;
+		assert.equal(voicesOf(older)?.heard, undefined);
+		assert.equal(heardOf(voicesOf(older), "vi"), undefined);
+		assert.equal(heardOf(null, "vi"), undefined);
+	});
+
+	it("takes a word of one character for one where the script has such", () => {
+		for (const text of ["是。", "네.", "हाँ", "không"]) assert.ok(meaningful(text), text);
+		for (const text of ["", "a.", "я", "Hmm."]) assert.ok(!meaningful(text), text);
 	});
 
 	it("resolves a choice against the offer: the server's default for none and for what it doesn't have", () => {
@@ -163,7 +182,7 @@ describe("the speech server's files a source install fetches", () => {
 			const { url, size, sha256 } = downloadOf(name)!;
 			assert.match(
 				url,
-				/^https:\/\/raw\.githubusercontent\.com\/badlogic\/pi-roam-voice\/[0-9a-f]{40}\/bin\/pi-speech-/,
+				/^https:\/\/raw\.githubusercontent\.com\/duylvh\/pi-roam-voice\/[0-9a-f]{40}\/bin\/pi-speech-/,
 			);
 			assert.ok(url.endsWith(name) && size > 1e6, name);
 			assert.match(sha256, /^[0-9a-f]{64}$/);

@@ -17,8 +17,16 @@ import {
 	ValueRow,
 } from "@earendil-works/pi-roam/v1/web";
 import { usePreference } from "@earendil-works/pi-roam/v1/web/preferences";
-import { languagesOf, PAUSES, resolved, SPEEDS } from "./choice.ts";
-import { ENGINE, PausePreference, type VoiceChoice, VoicePreference, VoiceService, type Voices } from "./contract.ts";
+import { heardOf, languagesOf, PAUSES, resolved, SPEEDS } from "./choice.ts";
+import {
+	ENGINE,
+	HeardPreference,
+	PausePreference,
+	type VoiceChoice,
+	VoicePreference,
+	VoiceService,
+	type Voices,
+} from "./contract.ts";
 import { messages } from "./messages.ts";
 import { playSample, stopSample } from "./page-fetch.ts";
 import { useFailureText } from "./speech-failure.tsx";
@@ -28,6 +36,9 @@ const SERVICE_READ = ["configured", "voices", "failure"] as const;
 
 /** The service's one object. */
 const NO_PARAMS = {};
+
+/** The pick that is no language: Parakeet finds out. */
+const ANY = "any";
 
 /** The voices sheet. */
 const VOICES = "badlogic.voice.voices";
@@ -58,6 +69,7 @@ function Choices({ voices }: { readonly voices: Voices | null }) {
 	const sheet = useSheet();
 	const [choice, setChoice] = usePreference(VoicePreference);
 	const [pause, setPause] = usePreference(PausePreference);
+	const [heard, setHeard] = usePreference(HeardPreference);
 	const action = useAction();
 	const { voice, language, speed } = resolved(voices, choice);
 	const languages = languagesOf(voices);
@@ -99,6 +111,19 @@ function Choices({ voices }: { readonly voices: Voices | null }) {
 					}))}
 					value={String(speed)}
 				/>
+				{voices?.heard === undefined ? null : (
+					<PickRow
+						data={{ "data-voice-heard": heardOf(voices, heard) ?? ANY }}
+						description={t("heardHint")}
+						label={t("heard")}
+						onPick={(next) => void action.overlap((ctx) => setHeard(next === ANY ? null : next, ctx))}
+						options={[
+							{ value: ANY, label: t("heardAny") },
+							...voices.heard.map((option) => ({ value: option.id, label: option.name })),
+						]}
+						value={heardOf(voices, heard) ?? ANY}
+					/>
+				)}
 				<PickRow
 					data={{ "data-voice-pause": String(pause) }}
 					description={t("pauseHint")}

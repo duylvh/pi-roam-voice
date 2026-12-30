@@ -125,6 +125,10 @@ export const messages = voicePlugin.messages({
 		serviceDefault: "The service's default",
 		language: "Language",
 		speed: "Speed",
+		heard: "Language you speak",
+		heardAny: "Automatic (25 European languages)",
+		heardHint:
+			"Automatic uses Parakeet. A chosen language uses TinyASR, whose pack (about 35 MB) is downloaded the first time you speak it.",
 		pause: "Pause before sending",
 		pauseHint: "How long you can pause before what you said is sent.",
 		seconds: (value: string) => `${value} s`,
@@ -266,6 +270,10 @@ export const messages = voicePlugin.messages({
 		serviceDefault: "Standard des Dienstes",
 		language: "Sprache",
 		speed: "Tempo",
+		heard: "Sprache, die du sprichst",
+		heardAny: "Automatisch (25 europäische Sprachen)",
+		heardHint:
+			"Automatisch nutzt Parakeet. Eine gewählte Sprache nutzt TinyASR, dessen Paket (etwa 35 MB) heruntergeladen wird, wenn du sie zum ersten Mal sprichst.",
 		pause: "Pause vor dem Senden",
 		pauseHint: "Wie lange du Pause machen kannst, bevor das Gesagte gesendet wird.",
 		seconds: (value: string) => `${value} s`,

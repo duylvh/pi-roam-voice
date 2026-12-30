@@ -486,6 +486,11 @@ impl Session {
                 }
                 Err(message) => self.error("invalid_config", &message, None),
             },
+            "hear" => {
+                if let Err(message) = self.finals.hear(&body) {
+                    self.error("invalid_config", &message, None);
+                }
+            }
             kind @ ("config" | "speak" | "cancel") if !self.connection.owner => self.error("forbidden", &format!("{kind} is for the owner"), id),
             "config" => {
                 let mut inner = self.room.inner.lock().unwrap();
@@ -556,6 +561,7 @@ impl Session {
             }
             self.connection.publishing.store(true, Ordering::SeqCst);
         }
+        self.finals.prepare(None);
         let now = Instant::now();
         self.mic = Some(Mic {
             segmenter: self.speech.segmenter(self.silence), last: now, bucket: MIC_BURST, filled: now, excess: 0.0, noticed: None,
@@ -647,10 +653,10 @@ impl Session {
         mic.interim = heard;
         mic.busy.store(true, Ordering::SeqCst);
         let (busy, current, mine) = (mic.busy.clone(), mic.utterance.clone(), mic.segmenter.utterances);
-        let (speech, out) = (self.speech.clone(), self.connection.out.clone());
+        let (speech, out, heard) = (self.speech.clone(), self.connection.out.clone(), self.finals.heard());
         tokio::spawn(async move {
             let started = Instant::now();
-            let text = speech.interim(audio).await;
+            let text = speech.interim(audio, heard).await;
             busy.store(false, Ordering::SeqCst);
             match text {
                 Ok(text) if !text.is_empty() && current.load(Ordering::SeqCst) == mine => {

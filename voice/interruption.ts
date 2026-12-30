@@ -77,11 +77,14 @@ const FILLERS = new Set([
 ]);
 
 const wordsOf = (text: string): string[] =>
-	(text.toLowerCase().match(/[\p{L}\p{N}][\p{L}\p{N}'’-]*/gu) ?? []).filter((word) => !FILLERS.has(word));
+	(text.toLowerCase().match(/[\p{L}\p{N}][\p{L}\p{M}\p{N}'’-]*/gu) ?? []).filter((word) => !FILLERS.has(word));
 
-/** Whether a transcript holds a real word: one that is no filler, and longer than a letter unless it is a number. */
+/**
+ * Whether a transcript holds a real word: one that is no filler, and longer than a letter unless it is a number or in a
+ * script without capitals, where one can be a word ("是", "네").
+ */
 export function meaningful(text: string): boolean {
-	return wordsOf(text).some((word) => word.length > 1 || /\p{N}/u.test(word));
+	return wordsOf(text).some((word) => word.length > 1 || /[\p{N}\p{Lo}]/u.test(word));
 }
 
 /** How long after the agent's speech stopped what the microphone heard may still be its echo. */
