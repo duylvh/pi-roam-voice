@@ -1,3 +1,9 @@
+## [Unreleased]
+
+### Added
+
+- Vietnamese stop phrases: "dừng lại", "ngừng lại", "thôi", "im lặng", "hủy" and the like stop the agent, as "stop" does.
+
 ## [0.2.1-tinyasr.1]
 
 ### Added

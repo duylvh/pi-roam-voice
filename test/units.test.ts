@@ -11,6 +11,7 @@ import { executableName } from "../own-process.ts";
 import { setupOf, voicesOf, whereOf } from "../speech.ts";
 import { microphoneError } from "../voice/engine.ts";
 import { Interruption, isEcho, meaningful } from "../voice/interruption.ts";
+import { isStopCommand } from "../voice/speech-text.ts";
 import { setVoice, VOICE_PROMPT, voicePrompt, voiceSection } from "../worker.ts";
 import { FAKE_VOICES } from "./fake-speech.ts";
 
@@ -64,6 +65,12 @@ describe("the service's voices", () => {
 		assert.equal(voicesOf(older)?.heard, undefined);
 		assert.equal(heardOf(voicesOf(older), "vi"), undefined);
 		assert.equal(heardOf(null, "vi"), undefined);
+	});
+
+	it("stops at a Vietnamese stop phrase, not at a sentence with one in it", () => {
+		for (const text of ["Dừng lại.", "Dừng lại".normalize("NFD"), "Thôi!", "Huỷ đi", "Stop."])
+			assert.ok(isStopCommand(text), text);
+		for (const text of ["Dừng lại ở dòng mười.", "Thôi được, làm tiếp đi."]) assert.ok(!isStopCommand(text), text);
 	});
 
 	it("takes a word of one character for one where the script has such", () => {
