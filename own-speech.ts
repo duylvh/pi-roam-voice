@@ -7,7 +7,8 @@ import { pluginFile } from "@earendil-works/chord/plugins";
 import { contribute, type FacetHost, method, num, type PiRoamPrincipal, until } from "@earendil-works/pi-roam/v1";
 import { ServerRuntime } from "@earendil-works/pi-roam/v1/server";
 import { OwnProgress } from "./contract.ts";
-import { executableName, OFF, type OwnAddress, OwnProcess } from "./own-process.ts";
+import { downloadOf } from "./executables.ts";
+import { type Download, executableName, OFF, type OwnAddress, OwnProcess } from "./own-process.ts";
 import { voicePlugin } from "./plugin.ts";
 import { VoiceStore } from "./store.ts";
 
@@ -31,14 +32,17 @@ let current: OwnProcess | undefined;
 /** Its address and token, once it can speak and listen. */
 export const ownAddress = (): OwnAddress | undefined => current?.address;
 
-/** Its file for this system, `undefined` where the plugin has none. */
-async function executable(): Promise<string | undefined> {
+/**
+ * Its file for this system: the plugin's own (`bin/`, on the `release` branch), or where to fetch it for a plugin
+ * installed from the source (`executables.ts`); `undefined` where there is none for the system.
+ */
+async function executable(): Promise<string | Download | undefined> {
 	const name = executableName();
 	if (name === undefined) return undefined;
 	const file = pluginFile(`bin/${name}`);
 	return access(file).then(
 		() => file,
-		() => undefined,
+		() => downloadOf(name),
 	);
 }
 

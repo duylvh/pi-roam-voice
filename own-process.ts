@@ -4,7 +4,7 @@
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { access, chmod, copyFile, mkdir, readdir, readFile, rename, rm, stat } from "node:fs/promises";
+import { access, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -12,6 +12,9 @@ import { createInterface } from "node:readline";
 const START_MS = 30_000;
 const ANSWER_MS = 10_000;
 const STOP_MS = 3_000;
+
+/** How long its file may take to arrive (6 MB). */
+const FETCH_MS = 10 * 60_000;
 
 /** How often its download is asked about. */
 const POLL_MS = 1_000;
@@ -45,35 +48,93 @@ export function executableName(platform: string = process.platform, arch: string
 	return `pi-speech-${system}-${arch}${platform === "win32" ? ".exe" : ""}`;
 }
 
+/** A server's file to fetch where the plugin came without it: where from, how long it is and its content's sha256. */
+export type Download = { readonly url: string; readonly size: number; readonly sha256: string };
+
+/** What the whole download is about, the server's file being a fraction of its models: it shows as 0 % of this. */
+const ALL_BYTES = 1.13e9;
+
+/** A file's name in `bin/` by its content (`sha256`, in hex). */
+const nameOf = (sha256: string, exe: boolean) => `pi-speech-${sha256.slice(0, 16)}${exe ? ".exe" : ""}`;
+
+const sumOf = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+
+/** Puts `bytes` at `folder`/`name`, executable, whole or not at all. */
+async function put(folder: string, name: string, bytes: Uint8Array): Promise<void> {
+	const part = join(folder, `${name}.${randomBytes(4).toString("hex")}.part`);
+	try {
+		await writeFile(part, bytes, { mode: 0o755 });
+		await rename(part, join(folder, name));
+	} finally {
+		await rm(part, { force: true });
+	}
+}
+
+/** Removes every file of `folder` but `name`. One still running stays (Windows), until the next start. */
+async function onlyIn(folder: string, name: string): Promise<void> {
+	for (const other of await readdir(folder))
+		if (other !== name) await rm(join(folder, other), { force: true }).catch(() => {});
+}
+
+/**
+ * The server's file that `download` names, in `folder`: fetched once, and used only when its length and its sha256 are
+ * the ones written in the plugin's source; one there already is checked the same way. `progress` tells the bytes here.
+ */
+export async function downloaded(
+	{ url, size, sha256 }: Download,
+	folder: string,
+	progress: (done: number) => void = () => {},
+	signal?: AbortSignal,
+): Promise<string> {
+	const name = nameOf(sha256, url.endsWith(".exe"));
+	const path = join(folder, name);
+	await mkdir(folder, { recursive: true });
+	const there = await readFile(path).catch(() => undefined);
+	if (there === undefined || sumOf(there) !== sha256) {
+		try {
+			const late = AbortSignal.timeout(FETCH_MS);
+			const reply = await fetch(url, { signal: signal === undefined ? late : AbortSignal.any([signal, late]) });
+			if (!reply.ok || reply.body === null) throw new Error(`the server answered ${reply.status}`);
+			const chunks: Uint8Array[] = [];
+			let done = 0;
+			for await (const chunk of reply.body) {
+				done += chunk.byteLength;
+				if (done > size) throw new Error("it is longer than expected");
+				chunks.push(chunk);
+				progress(done);
+			}
+			if (done < size) throw new Error("the connection ended early");
+			const bytes = Buffer.concat(chunks);
+			const sum = sumOf(bytes);
+			if (sum !== sha256) throw new Error(`its checksum is ${sum}, not ${sha256}`);
+			await put(folder, name, bytes);
+		} catch (error) {
+			const { message, cause } = error as Error;
+			const why = cause instanceof Error ? `${message}: ${cause.message}` : message;
+			throw new Error(`downloading ${url.slice(url.lastIndexOf("/") + 1)}: ${why}`, { cause: error });
+		}
+	}
+	await onlyIn(folder, name);
+	return path;
+}
+
 /**
  * A copy of `file` in `folder`, by its content, made once: the plugin's own file may be replaced while the server runs
  * (Windows refuses that), and may have lost its executable bit. Copies of other contents are removed.
  */
 export async function installed(file: string, folder: string): Promise<string> {
-	const sum = createHash("sha256")
-		.update(await readFile(file))
-		.digest("hex")
-		.slice(0, 16);
-	const name = `pi-speech-${sum}${file.endsWith(".exe") ? ".exe" : ""}`;
+	const bytes = await readFile(file);
+	const name = nameOf(sumOf(bytes), file.endsWith(".exe"));
 	const path = join(folder, name);
 	await mkdir(folder, { recursive: true });
-	try {
-		await access(path);
-	} catch {
-		const part = `${path}.${randomBytes(4).toString("hex")}.part`;
-		await copyFile(file, part);
-		await chmod(part, 0o755);
-		await rename(part, path);
-	}
-	// One still running stays (Windows), until the next start.
-	for (const other of await readdir(folder))
-		if (other !== name) await rm(join(folder, other), { force: true }).catch(() => {});
+	await access(path).catch(() => put(folder, name, bytes));
+	await onlyIn(folder, name);
 	return path;
 }
 
 type OwnOptions = {
-	/** The server's file; `undefined`: none for this system. */
-	readonly file: string | undefined;
+	/** The server's file, or where to fetch it; `undefined`: none for this system. */
+	readonly file: string | Download | undefined;
 	/** Its own folder: `bin/` (its copy) and `models/`. */
 	readonly folder: string;
 	readonly onProgress: (progress: OwnProgress) => void;
@@ -89,6 +150,8 @@ export class OwnProcess {
 	#progress = OFF;
 	#address: OwnAddress | undefined;
 	#child: ChildProcess | undefined;
+	/** Its file is being fetched. */
+	#fetching: AbortController | undefined;
 	#running: Promise<void> | undefined;
 	#wake: () => void = () => {};
 	/** Its models are being removed: nothing starts meanwhile. */
@@ -205,7 +268,7 @@ export class OwnProcess {
 	async #serve(): Promise<string> {
 		const { file, folder, log } = this.#options;
 		if (file === undefined) throw new Error(`there is no speech server for ${process.platform} ${process.arch}`);
-		const path = await installed(file, join(folder, "bin"));
+		const path = await this.#executable(file, join(folder, "bin"));
 		const token = randomBytes(32).toString("hex");
 		const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => PASSED.test(name)));
 		if (!this.#wanted) return "not wanted";
@@ -239,6 +302,24 @@ export class OwnProcess {
 		});
 		await this.#models(() => over !== undefined);
 		return over ?? (await ended);
+	}
+
+	/** The server's file, ready to run: the plugin's own, or fetched (stopped when the server isn't wanted any more). */
+	async #executable(file: string | Download, folder: string): Promise<string> {
+		if (typeof file === "string") return installed(file, folder);
+		const stopped = new AbortController();
+		this.#fetching = stopped;
+		let told = 0;
+		const tell = (done: number) => {
+			if (Date.now() - told < POLL_MS) return;
+			told = Date.now();
+			this.#say("downloading", { done, total: ALL_BYTES });
+		};
+		try {
+			return await downloaded(file, folder, tell, stopped.signal);
+		} finally {
+			this.#fetching = undefined;
+		}
 	}
 
 	#late(ms: number, why: string): Promise<never> {
@@ -284,6 +365,7 @@ export class OwnProcess {
 
 	/** Ends the server: asked by closing its input, killed when it doesn't. */
 	async #stop(): Promise<void> {
+		this.#fetching?.abort();
 		const child = this.#child;
 		this.#child = undefined;
 		this.#address = undefined;

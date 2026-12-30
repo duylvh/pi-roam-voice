@@ -35,6 +35,16 @@ to the GGUF format and quantized to 8 bits by [handy-computer](https://huggingfa
 `d8d8c32cb2017c57e5307767343e97870f8a7f53`. It comes as it is, without warranties (section 5 of the licence).
 NVIDIA does not endorse this plugin.
 
+## TinyASR: speech to text in a chosen language
+
+By Dmytro Karaush and Telegram, under the Apache License 2.0:
+[licenses/tinyasr-Apache-2.0.txt](licenses/tinyasr-Apache-2.0.txt). Its [source](https://github.com/dkaraush/tinyasr),
+unchanged, commit `c2e03f26442ab2e4b9e14c3919a85eede2f86d84`, is linked into the executables. Its language packs, and the
+Silero VAD (MIT) it comes with, are downloaded unchanged from
+[TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR), commit
+`0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239`, when somebody first speaks a language. Trained mostly on
+[YODAS v3](https://huggingface.co/datasets/espnet/yodas3) (ESPnet, CC BY 3.0).
+
 ## Silero VAD 6.3: where speech begins and ends
 
 © 2020-present Silero Team, MIT: [licenses/silero-vad-MIT.txt](licenses/silero-vad-MIT.txt). Its weights (from

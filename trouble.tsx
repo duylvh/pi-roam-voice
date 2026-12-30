@@ -16,7 +16,7 @@ export function troubleOf(words: string): Trouble {
 	if (/no space left|not enough space|disk full|quota exceeded/i.test(problem)) return "space";
 	// By number too: Windows says it in its own language (10050 to 10065, 11001 to 11004).
 	if (
-		/look ?up|resolve|dns|nodename|host|network|connect|time[d ]*out|tls|certificate|proxy|the server answered|early|os error 1(00[56]\d|100[1-4])\)/i.test(
+		/look ?up|resolve|dns|nodename|host|network|connect|fetch failed|ENOTFOUND|EAI_AGAIN|time[d ]*out|tls|certificate|proxy|the server answered|early|os error 1(00[56]\d|100[1-4])\)/i.test(
 			problem,
 		)
 	)

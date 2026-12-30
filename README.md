@@ -5,6 +5,11 @@ speech to a speech service, each finished utterance is sent as your message, and
 sentence by sentence as they stream. Talking over an answer stops it; saying "stop" also stops the agent's run. While
 voice mode is on, the conversation's prompt asks for short spoken answers.
 
+> A fork of [badlogic/pi-roam-voice](https://github.com/badlogic/pi-roam-voice) that also hears with Telegram's
+> [TinyASR](https://huggingface.co/TelegramMessenger/TinyASR). [Following the original](#following-the-original) says how
+> it takes the original's changes. It has the same plugin name, so it replaces the original and keeps its settings and
+> models: remove that one first.
+
 ## For people
 
 - **Turn it on:** tap the microphone beside Send in a session. The first time, the browser asks for the microphone.
@@ -17,6 +22,9 @@ voice mode is on, the conversation's prompt asks for short spoken answers.
   microphone beside it mutes you while keeping voice mode on.
 - **Your voice:** Your settings → Voice: the voice (a tap plays it), the language it speaks, the speed, and the pause before what you said is sent. These are your preferences:
   the same in every conversation and on every browser.
+- **The language you speak:** Your settings → Voice → Language you speak. Automatic is Parakeet, which finds out among 25
+  European languages. Any other choice is TinyASR in that one language (78, Vietnamese among them); its pack, about
+  35 MB, is downloaded the first time you speak it. The language the answers are read in is chosen apart, under Language.
 - **On a phone:** the tap that turns voice mode on also unlocks the audio (iOS Safari plays audio only after a tap).
   The screen stays on while voice mode runs, where the browser can keep it on. If the browser holds the audio back
   (after a locked screen, or after you come back to a conversation whose voice mode was on), the line says so and the
@@ -26,29 +34,31 @@ voice mode is on, the conversation's prompt asks for short spoken answers.
 
 ## Install
 
-Needs Pi Roam 1.12 or newer. On the Plugins page: **Add plugin**, with this address:
+Needs Pi Roam 1.12 or newer. On the Plugins page: **Add plugin**, with this repository's address:
 
 ```text
-https://github.com/badlogic/pi-roam-voice@release
+https://github.com/duylvh/pi-roam-voice
 ```
 
 Or from a terminal on the Pi's machine:
 
 ```sh
-pi-roam plugin install https://github.com/badlogic/pi-roam-voice@release
+pi-roam plugin install https://github.com/duylvh/pi-roam-voice
 ```
 
-**The `@release` matters.** That branch is the plugin with its speech server for Linux, macOS and Windows (x64 and ARM64),
-made by CI at each release. Without it you get `main`, the source: it installs, but it has no speech server for your
-machine, so voice mode needs one on another machine (below), or one you build (`speech/README.md`). Installed without it?
-Remove the plugin and add it again with `@release`; its settings stay.
+That's all. Tap the microphone in a session, accept the voices' licence, and the Pi downloads what it needs and starts
+listening.
+
+The speech server's executable for the Pi's system (6 MB) is part of that download: a file CI built from `speech/` and
+tried on a machine of its kind. It comes from this repository at a commit written in the source (`executables.ts`), and
+it runs only when its length and sha256 are the ones written there.
 
 The plugin has no runtime dependencies: Pi Roam, React and Elanor are the running Pi's.
 
 ## The speech server
 
 Voice mode works with one speech server, `pi-speech`: speech to text with Silero VAD and Parakeet TDT 0.6B v3, text to
-speech with Supertonic 3, on the CPU. The plugin brings it, one executable per system in `bin/`. It runs on the Pi's
+speech with Supertonic 3, on the CPU. The plugin runs its own (one executable per system). It runs on the Pi's
 machine or on another one. The **Speech service** (`badlogic.voice.speech`) says where: Global's Settings (Settings →
 What is here, under Configuration).
 
@@ -157,6 +167,7 @@ Open a session, tap the microphone beside Send, and allow the microphone. Pick y
 | `own-process.ts`, `own-speech.ts` | the plugin's own speech server: kept running, its download followed |
 | `speech/` | the source of the plugin's own speech server, in Rust |
 | `bin/` | that server for each system (`pi-speech-<system>-<arch>`), built from it: not in git, but on the `release` branch |
+| `executables.ts`, `scripts/pin-executables.mjs` | which of those files a plugin without `bin/` fetches; run the script after each release that changed `speech/` |
 | `scripts/package.mjs` | the package people install: the plugin, `bin/` and the notices |
 | `THIRD-PARTY-NOTICES.md`, `licenses/` | the models' and libraries' licences |
 | `speech.ts` | the kind's server, the service's voices, the token drop, `VoiceService` |
@@ -188,6 +199,20 @@ BADLOGIC_VOICE_REAL_URL=http://127.0.0.1:8000 BADLOGIC_VOICE_REAL=<file with VOI
 
 The page's tests (`test/voice-button.test.tsx`) were written for a test helper that Pi Roam 1.12 no longer has
 (`v1/testing/page`); until they are ported they don't run.
+
+## Following the original
+
+`main` is the original's `main` with this fork's commits on top of it, merged, never rebased:
+
+```sh
+git remote add upstream https://github.com/badlogic/pi-roam-voice   # once per clone
+git fetch upstream && git merge upstream/main
+```
+
+`executables.ts` conflicts after each of the original's releases: keep this fork's (`git checkout --ours executables.ts`).
+Its files are built from this fork's `speech/`, so when the merge changed that folder, release: raise the version in
+`package.json` and `plugin.json`, push a tag `v<version>`, wait for the Speech server workflow, then
+`node scripts/pin-executables.mjs`, commit and push.
 
 ## License
 

@@ -1,3 +1,23 @@
+## [0.2.1-tinyasr.1]
+
+### Added
+
+- **Language you speak** (Your settings → Voice): speech in a chosen language is heard by TinyASR, 78 languages and
+  scripts, Vietnamese, Chinese, Japanese and Arabic among them. A language's pack, about 35 MB, is downloaded the first time
+  it is spoken. Automatic, the default, stays Parakeet.
+
+### Fixed
+
+- An utterance the speech server fails to decode no longer holds back every message after it.
+- A one-character answer in a script without capitals ("是", "네") is sent, not taken for noise.
+
+## [0.2.1]
+
+### Fixed
+
+- Installed from `https://github.com/badlogic/pi-roam-voice`, the plugin runs its speech server on this machine: the
+  executable for the system comes with the download that starts once the voices' licence is accepted.
+
 ## [0.2.0]
 
 ### Added
@@ -23,7 +43,6 @@
 - **Only `pi-speech` works.** An address of another speech service (sts-server) no longer does: choose On this machine, or
   run `pi-speech` there.
 - Its voices are Supertonic's. A saved Kokoro or Pocket voice falls back to the default voice.
-- Installed from the `release` branch, which carries the speech server for every system.
 - Needs Pi Roam 1.12. The tools' names stay; in a closed place (Inherit things off) agents no longer have them until
   somebody lets the set in there.
 - An agent disables the Speech service at a place only as Admin. People notice nothing.

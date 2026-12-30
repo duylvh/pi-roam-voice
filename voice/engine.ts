@@ -109,8 +109,8 @@ export type VoiceChat = {
 	stop(): Promise<{ readonly restored: readonly string[] }>;
 };
 
-/** The voice (an ID of the speech server's), the speed and the language. */
-export type VoiceSettings = { voice: string; speed: number; language?: string };
+/** The voice (an ID of the speech server's), the speed and the language; `heard`: the language the person speaks. */
+export type VoiceSettings = { voice: string; speed: number; language?: string; heard?: string };
 
 const targetSttSampleRate = 16000;
 /** The room's largest microphone frame: 16000 bytes of PCM16. */
@@ -210,6 +210,8 @@ export class VoiceEngine {
 	readonly #producer: () => boolean;
 	readonly #sendLog: ((batch: LogBatch) => Promise<void>) | undefined;
 	#running = false;
+	/** The language this connection's room was told. */
+	#toldHeard: string | undefined;
 	#micStream: MediaStream | undefined;
 	/** Whether the microphone runs with the browser's echo canceller (off while the output is headphones). */
 	#echoCancellation = true;
@@ -381,6 +383,19 @@ export class VoiceEngine {
 
 	#sendPause(): void {
 		if (this.#pause !== undefined) this.#send({ type: "vad", silence: this.#pause });
+	}
+
+	/** The language this person speaks changed: the room is told. */
+	heardChanged(): void {
+		this.#sendHeard();
+	}
+
+	#sendHeard(): void {
+		const { heard } = this.#settings();
+		// Nothing for Parakeet, the room's default: a server that has only it knows no such command.
+		if (heard === this.#toldHeard || this.#socket?.readyState !== WebSocket.OPEN) return;
+		this.#toldHeard = heard;
+		this.#send({ type: "hear", language: heard ?? null });
 	}
 
 	/** The room's voice changed (the owner's choice): the room is told. */
@@ -693,6 +708,9 @@ export class VoiceEngine {
 		this.#socket = socket;
 		socket.onopen = () => {
 			this.#log("room socket open");
+			// Before any sound, so that only the recognizer needed is loaded.
+			this.#toldHeard = undefined;
+			this.#sendHeard();
 			this.#update();
 		};
 		socket.onmessage = (event) => {
@@ -780,6 +798,7 @@ export class VoiceEngine {
 			this.#members.delete(event.member.id);
 			this.#talking.delete(event.member.id);
 		} else if (event.type === "config") this.#log(`room voice ${event.voice} ${event.speed}`);
+		else if (event.type === "hear") this.#log(`hears ${event.language ?? "any language of Parakeet"}`);
 		else if (event.type === "vad") this.#log(`pause before sending: ${event.silence} s`);
 		else if (event.type === "speak_ack") {
 			if (event.duplicate) this.#log(`sentence ${event.id}: already said (another tab)`);

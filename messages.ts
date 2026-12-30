@@ -20,7 +20,7 @@ export const messages = voicePlugin.messages({
 		setUp: "Accept and download 1.1 GB",
 		setupTitle: "Set up voice mode",
 		setupWhat:
-			"Voice mode needs its voices and its speech recognizer: 1.1 GB, downloaded once and kept in this Pi's cache folder on its machine.",
+			"Voice mode needs its speech server, its voices and its speech recognizer: 1.1 GB, downloaded once and kept in this Pi's cache folder on its machine.",
 		setupPrivate: "What you say is turned into text on that machine. No outside speech service hears it.",
 		setupLicence:
 			"The voices are Supertonic 3 by Supertone, under the OpenRAIL-M licence. In short, nobody may use them to:",
@@ -67,7 +67,7 @@ export const messages = voicePlugin.messages({
 		troubleOther: "Something went wrong.",
 		troubleDetails: "Details",
 		setUpHint:
-			"Voice mode needs a speech server. It comes with this plugin and downloads its voices and its recognizer once, 1.1 GB. What you say stays on this machine.",
+			"Voice mode needs a speech server. The plugin runs its own, and downloads it, its voices and its recognizer once, 1.1 GB. What you say stays on this machine.",
 		licenceTerms:
 			"The voices are Supertonic 3 by Supertone: whoever uses them must keep to its licence's use restrictions.",
 		licenceVoices: "Its licence (OpenRAIL-M)",
@@ -75,7 +75,7 @@ export const messages = voicePlugin.messages({
 		elsewhereHint: "For a Pi on a small machine: pi-speech, the same speech server, runs on a stronger one.",
 		elsewhereHow: "How to run it there",
 		noServer:
-			"This copy of the plugin came without a speech server for this machine. To run it here (Linux, macOS or Windows), remove the plugin and add it again from",
+			"There is no speech server for this machine's system: it runs on Linux, macOS and Windows, on x64 and ARM64.",
 		address: "Its address",
 		addressExample: "https://voice.example.com",
 		addressInvalid: "An address starts with https:// or http://",
@@ -125,6 +125,10 @@ export const messages = voicePlugin.messages({
 		serviceDefault: "The service's default",
 		language: "Language",
 		speed: "Speed",
+		heard: "Language you speak",
+		heardAny: "Automatic (25 European languages)",
+		heardHint:
+			"Automatic uses Parakeet. A chosen language uses TinyASR, whose pack (about 35 MB) is downloaded the first time you speak it.",
 		pause: "Pause before sending",
 		pauseHint: "How long you can pause before what you said is sent.",
 		seconds: (value: string) => `${value} s`,
@@ -156,7 +160,7 @@ export const messages = voicePlugin.messages({
 		setUp: "Zustimmen und 1,1 GB herunterladen",
 		setupTitle: "Sprachmodus einrichten",
 		setupWhat:
-			"Der Sprachmodus braucht seine Stimmen und seine Spracherkennung: 1,1 GB, einmal heruntergeladen und im Cache-Ordner dieses Pi auf seiner Maschine behalten.",
+			"Der Sprachmodus braucht seinen Sprachserver, seine Stimmen und seine Spracherkennung: 1,1 GB, einmal heruntergeladen und im Cache-Ordner dieses Pi auf seiner Maschine behalten.",
 		setupPrivate: "Was du sagst, wird auf dieser Maschine zu Text. Kein fremder Sprachdienst hört es.",
 		setupLicence:
 			"Die Stimmen sind Supertonic 3 von Supertone, unter der Lizenz OpenRAIL-M. Kurz gesagt darf niemand sie nutzen, um:",
@@ -206,7 +210,7 @@ export const messages = voicePlugin.messages({
 		troubleOther: "Etwas ist schiefgegangen.",
 		troubleDetails: "Details",
 		setUpHint:
-			"Der Sprachmodus braucht einen Sprachserver. Er kommt mit diesem Plugin und lädt seine Stimmen und seine Spracherkennung einmal herunter, 1,1 GB. Was du sagst, bleibt auf dieser Maschine.",
+			"Der Sprachmodus braucht einen Sprachserver. Das Plugin startet seinen eigenen und lädt ihn, seine Stimmen und seine Spracherkennung einmal herunter, 1,1 GB. Was du sagst, bleibt auf dieser Maschine.",
 		licenceTerms:
 			"Die Stimmen sind Supertonic 3 von Supertone: Wer sie nutzt, muss sich an die Nutzungsbeschränkungen der Lizenz halten.",
 		licenceVoices: "Die Lizenz (OpenRAIL-M)",
@@ -215,7 +219,7 @@ export const messages = voicePlugin.messages({
 			"Für ein Pi auf einer kleinen Maschine: pi-speech, derselbe Sprachserver, läuft auf einer stärkeren.",
 		elsewhereHow: "So läuft er dort",
 		noServer:
-			"Diese Kopie des Plugins kam ohne Sprachserver für diese Maschine. Damit er hier läuft (Linux, macOS oder Windows), entferne das Plugin und füge es neu hinzu von",
+			"Für das System dieser Maschine gibt es keinen Sprachserver: Er läuft auf Linux, macOS und Windows, auf x64 und ARM64.",
 		address: "Seine Adresse",
 		addressExample: "https://voice.example.com",
 		addressInvalid: "Eine Adresse beginnt mit https:// oder http://",
@@ -266,6 +270,10 @@ export const messages = voicePlugin.messages({
 		serviceDefault: "Standard des Dienstes",
 		language: "Sprache",
 		speed: "Tempo",
+		heard: "Sprache, die du sprichst",
+		heardAny: "Automatisch (25 europäische Sprachen)",
+		heardHint:
+			"Automatisch nutzt Parakeet. Eine gewählte Sprache nutzt TinyASR, dessen Paket (etwa 35 MB) heruntergeladen wird, wenn du sie zum ersten Mal sprichst.",
 		pause: "Pause vor dem Senden",
 		pauseHint: "Wie lange du Pause machen kannst, bevor das Gesagte gesendet wird.",
 		seconds: (value: string) => `${value} s`,
