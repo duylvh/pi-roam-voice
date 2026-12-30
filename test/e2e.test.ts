@@ -28,6 +28,7 @@ import {
 	type WorkspaceId,
 } from "@earendil-works/pi-roam/v1";
 import type { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
+import { MyPreferences } from "@earendil-works/pi-roam/v1/preferences";
 import { FileVaultKind } from "@earendil-works/pi-roam/v1/secrets";
 import { makeWorkspace, OneThing, Things } from "@earendil-works/pi-roam/v1/server";
 import { SignIns } from "@earendil-works/pi-roam/v1/server/sign-in";
@@ -42,7 +43,16 @@ import {
 	thingsStore,
 	within,
 } from "@earendil-works/pi-roam/v1/testing";
-import { LOG_PATH, SAMPLE_PATH, SAMPLE_TEXT, SpeechKind, VoiceService } from "../contract.ts";
+import {
+	HeardPreference,
+	LOG_PATH,
+	PausePreference,
+	SAMPLE_PATH,
+	SAMPLE_TEXT,
+	SpeechKind,
+	VoicePreference,
+	VoiceService,
+} from "../contract.ts";
 import { LICENCE, VoiceStore } from "../store.ts";
 import { FAKE_WAV, type FakeSpeech, fakeSpeech, OURS, READY } from "./fake-speech.ts";
 import { pluginCopy, withFakeServer } from "./plugin-copy.ts";
@@ -173,6 +183,29 @@ after(async () => {
 	await t?.close(context);
 	await fake?.close();
 	if (copy !== undefined) await rm(copy, { recursive: true, force: true });
+});
+
+describe("a person's choices", () => {
+	it("are saved, each of them", async () => {
+		const voice = { engine: "supertonic", voice: "supertonic-M1", speed: 1.2, language: "vi" };
+		for (const [preference, value] of [
+			[VoicePreference, voice],
+			[PausePreference, 1],
+			[HeardPreference, "vi"],
+			[HeardPreference, "zh-Hans"],
+			[HeardPreference, null],
+		] as const)
+			await as(leo, async (ctx) => {
+				const mine = await ctx.get(MyPreferences, { key: preference.name });
+				await mine.set({ version: preference.version, value }, ctx);
+				const saved = await until(
+					mine.current,
+					(now) => JSON.stringify(now.value) === JSON.stringify(value),
+					within(preference.name, ctx),
+				);
+				assert.equal(saved.version, preference.version);
+			});
+	});
 });
 
 describe("a fresh install", () => {

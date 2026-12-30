@@ -1,13 +1,13 @@
 // Voice mode on the server: the store, the speech server of its own, the Speech service kind (seeded in Global) and what people see of it, the voice
 // room's bridge to the speech service, the routes (samples, the page's voice log, the token drop), and the preferences
-// (the person's voice and pause), and the speech service tools' switches.
+// (the person's voice, pause and language spoken), and the speech service tools' switches.
 
 import { defineFacet } from "@earendil-works/pi-roam/v1";
 import { switchesValue } from "@earendil-works/pi-roam/v1/harness";
 import { serveToolSwitches } from "@earendil-works/pi-roam/v1/server/harness";
 import { Preferences } from "@earendil-works/pi-roam/v1/server/preferences";
 import { serveBridge } from "./bridge.ts";
-import { PausePreference, SPEECH_SWITCHES, SpeechToolsKind, VoicePreference } from "./contract.ts";
+import { HeardPreference, PausePreference, SPEECH_SWITCHES, SpeechToolsKind, VoicePreference } from "./contract.ts";
 import { serveOwnSpeech } from "./own-speech.ts";
 import { voicePlugin } from "./plugin.ts";
 import { serveRoutes } from "./routes.ts";
@@ -24,5 +24,5 @@ export default defineFacet((host, self) => {
 	serveSpeech(host);
 	serveBridge(host);
 	serveRoutes(host);
-	self.contribute(Preferences, [VoicePreference, PausePreference]);
+	self.contribute(Preferences, [VoicePreference, PausePreference, HeardPreference]);
 });

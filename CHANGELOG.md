@@ -4,6 +4,10 @@
 
 - Vietnamese stop phrases: "dừng lại", "ngừng lại", "thôi", "im lặng", "hủy" and the like stop the agent, as "stop" does.
 
+### Fixed
+
+- Language you speak is saved: the server refused it ("Couldn't save your preference").
+
 ## [0.2.1-tinyasr.1]
 
 ### Added
