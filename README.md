@@ -211,7 +211,7 @@ git fetch upstream && git merge upstream/main
 
 `executables.ts` conflicts after each of the original's releases: keep this fork's (`git checkout --ours executables.ts`).
 Its files are built from this fork's `speech/`, so when the merge changed that folder, release: raise the version in
-`package.json` and `plugin.json`, push a tag `v<version>`, wait for the Speech server workflow, then
+`package.json` and `plugin.json`, push a tag `v<version>`, wait for the Speech server workflow (none started: `gh workflow run speech.yml --ref v<version>`), then
 `node scripts/pin-executables.mjs`, commit and push.
 
 ## License
