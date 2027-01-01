@@ -4,7 +4,7 @@
 #
 # A tag v<version> also publishes it: a commit of the package, and nothing else, on the `release` branch. The plugin is
 # installed from the source, which fetches the executable for its system from that commit, pinned in executables.ts
-# (scripts/pin-executables.mjs, run after a release that changed speech/).
+# (scripts/pin-executables.mjs, run after a release that changed speech/), unless that version's commit is there already.
 name: Speech server
 
 on:
@@ -29,12 +29,12 @@ jobs:
       matrix:
         include:
           # musl: one file for every Linux, whatever its libc.
-          - { runner: ubuntu-latest, target: x86_64-unknown-linux-musl, name: linux-x64 }
+          - { runner: ubuntu-latest, target: x86_64-unknown-linux-musl, name: linux-x64, qwen: 1 }
           - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: linux-arm64 }
-          - { runner: macos-latest, target: aarch64-apple-darwin, name: darwin-arm64 }
+          - { runner: macos-latest, target: aarch64-apple-darwin, name: darwin-arm64, qwen: 1 }
           # Tried on Apple silicon through Rosetta: that it works, not how fast it is.
           - { runner: macos-latest, target: x86_64-apple-darwin, name: darwin-x64, rosetta: true }
-          - { runner: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x64, exe: .exe }
+          - { runner: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x64, exe: .exe, qwen: 1 }
           - { runner: windows-11-arm, target: aarch64-pc-windows-msvc, name: windows-arm64, exe: .exe }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
@@ -122,7 +122,7 @@ jobs:
           "../bin/$FILE" serve --data models &
           server=$!
           for _ in $(seq 60); do curl -sf http://127.0.0.1:18012/health && break; sleep 0.5; done
-          node tests/client.mjs http://127.0.0.1:18012
+          QWEN=${{ matrix.qwen }} node tests/client.mjs http://127.0.0.1:18012
           kill $server
 
   package:
@@ -184,7 +184,11 @@ jobs:
           git config user.name github-actions
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
           git remote add origin "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY.git"
-          if git fetch -q --depth 1 origin release; then git reset -q --soft FETCH_HEAD; fi
+          if git fetch -q --depth 1 origin release; then
+            # Put there before the tag: the plugin's source at the tag names that very commit (executables.ts).
+            case "$(git log -1 --format=%s FETCH_HEAD)" in "$GITHUB_REF_NAME, "*) echo "already there"; exit 0 ;; esac
+            git reset -q --soft FETCH_HEAD
+          fi
           tar -xzf ../package.tar.gz
           git add --all --force
           git commit -qm "$GITHUB_REF_NAME, from $GITHUB_SHA"

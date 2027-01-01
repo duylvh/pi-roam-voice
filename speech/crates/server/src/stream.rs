@@ -1,13 +1,12 @@
 //! `WS /speak/stream`: requests spoken in order, one at a time per socket, each streamed while it is made.
 
-use crate::api::{parse_say, valid_id, voice_id, App, ENGINE};
+use crate::api::{parse_say, valid_id, App};
 use crate::socket::{self, Bounds, Out};
 use crate::speech::{Say, Speech};
 use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::Response;
 use serde_json::{json, Value};
-use speech_engine::SAMPLE_RATE;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,7 +25,7 @@ type Queued = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
 pub async fn handle(State(app): State<Arc<App>>, upgrade: WebSocketUpgrade) -> Response {
     upgrade.max_message_size(64 * 1024).on_upgrade(move |socket| async move {
         let speech = app.speech.clone();
-        let _user = speech.connect();
+        let _user = speech.connect(false);
         let out = Out::new(Bounds::NONE);
         let mut messages = socket::run(socket, out.clone());
         let queued: Queued = Arc::default();
@@ -38,7 +37,7 @@ pub async fn handle(State(app): State<Arc<App>>, upgrade: WebSocketUpgrade) -> R
                 out.json(json!({ "type": "error", "error": "expected text frames" }));
                 continue;
             };
-            if let Err((id, error)) = receive(&text, &queued, &jobs) {
+            if let Err((id, error)) = receive(&app.speech, &text, &queued, &jobs) {
                 let mut message = json!({ "type": "error", "error": error });
                 if let Some(id) = id {
                     message["id"] = id.into();
@@ -54,7 +53,7 @@ pub async fn handle(State(app): State<Arc<App>>, upgrade: WebSocketUpgrade) -> R
 }
 
 /// Queues or cancels what `text` asks for; an error with the request's id once that is known.
-fn receive(text: &str, queued: &Queued, jobs: &mpsc::UnboundedSender<Job>) -> Result<(), (Option<String>, String)> {
+fn receive(speech: &Speech, text: &str, queued: &Queued, jobs: &mpsc::UnboundedSender<Job>) -> Result<(), (Option<String>, String)> {
     let body: Value = serde_json::from_str(text).map_err(|_| (None, "invalid JSON".to_string()))?;
     match body.get("type").and_then(Value::as_str) {
         Some("cancel") => {
@@ -72,7 +71,7 @@ fn receive(text: &str, queued: &Queued, jobs: &mpsc::UnboundedSender<Job>) -> Re
             if queued.contains_key(id) {
                 return Err((Some(id.into()), "duplicate id".into()));
             }
-            let say = parse_say(&body).map_err(|error| (Some(id.to_string()), error))?;
+            let say = parse_say(speech, &body).map_err(|error| (Some(id.to_string()), error))?;
             let stop = Arc::new(AtomicBool::new(false));
             queued.insert(id.into(), stop.clone());
             let _ = jobs.send(Job { id: id.into(), say, stop });
@@ -96,11 +95,11 @@ async fn work(speech: Arc<Speech>, out: Arc<Out>, queued: Queued, mut jobs: mpsc
 async fn run(speech: &Arc<Speech>, out: &Arc<Out>, job: &Job) {
     let started = Instant::now();
     let (mut first, mut bytes) = (None, 0);
-    out.json(json!({ "type": "start", "id": job.id, "engine": ENGINE, "voice": voice_id(job.say.voice),
-                     "language": job.say.language, "sampleRate": SAMPLE_RATE }));
-    let (chunks, mut heard) = mpsc::unbounded_channel::<Vec<u8>>();
+    out.json(json!({ "type": "start", "id": job.id, "engine": job.say.voice.engine(), "voice": job.say.voice.id(),
+                     "language": job.say.language, "sampleRate": job.say.voice.rate() }));
+    let (chunks, mut heard) = mpsc::unbounded_channel::<(usize, Vec<u8>)>();
     let send = async {
-        while let Some(pcm) = heard.recv().await {
+        while let Some((_, pcm)) = heard.recv().await {
             if job.stop.load(Ordering::Relaxed) {
                 continue;
             }
@@ -120,5 +119,5 @@ async fn run(speech: &Arc<Speech>, out: &Arc<Out>, job: &Job) {
     }
     out.json(json!({ "type": "done", "id": job.id, "cancelled": job.stop.load(Ordering::Relaxed), "firstChunkMs": first,
                      "ms": started.elapsed().as_millis() as u64,
-                     "audioMs": (bytes as f64 / 2.0 * 1000.0 / SAMPLE_RATE as f64).round() as u64 }));
+                     "audioMs": (bytes as f64 / 2.0 * 1000.0 / f64::from(job.say.voice.rate())).round() as u64 }));
 }

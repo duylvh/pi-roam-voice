@@ -3,7 +3,9 @@
 // Barge-in listens only while the agent's speech actually plays: then the microphone is buffered, and sound the
 // playback does not explain streams the speaker to the room. While the agent only works (nothing plays) the
 // microphone streams as usual. In both cases only words the room recognizes interrupt the agent (interruption.ts).
+
 import type { BargeInPhase } from "./barge-in.ts";
+import type { UtteranceEnd } from "./protocol.ts";
 
 /** The phase pibot's detector is given: "speaking" only while speech plays, so it listens for barge-in only then. */
 export function bargeInPhase(state: { hearing: boolean; playing: boolean }): BargeInPhase {
@@ -29,3 +31,14 @@ export function echoCancellationFor(devices: readonly AudioOutput[]): boolean {
 	const used = outputs.find((device) => device.deviceId === "default") ?? outputs[0];
 	return !(used && WORN.test(used.label));
 }
+
+/** How long after the agent's speech stopped the microphone may still hear it: the room, and the sound card's delay. */
+export const ECHO_END_MS = 700;
+
+/**
+ * What ends an utterance now. While the agent speaks, a pause alone, though `ends` says that it sounds finished: the
+ * agent's own words, heard back through a loudspeaker, sound finished after the first ("Sure."), and one or two words can't be
+ * told from the speaker's (`isEcho`); up to the pause more of them follow, which can.
+ */
+export const endNow = (ends: UtteranceEnd, heard: boolean): UtteranceEnd =>
+	ends.turn && heard ? { silence: ends.fixed ?? ends.silence, turn: false } : ends;

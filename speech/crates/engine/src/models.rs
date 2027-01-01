@@ -39,5 +39,11 @@ pub const MODELS: &[ModelFile] = &[
         url: "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/d8d8c32cb2017c57e5307767343e97870f8a7f53/parakeet-tdt-0.6b-v3-Q8_0.gguf" },
 ];
 
+/// What `load_ends` reads. Apart from `MODELS`: without it everything works, only no turn ends early.
+pub const ENDS: &[ModelFile] = &[
+    ModelFile { path: "duplexturn/duplexturn_nano_v21_eou_int8.onnx", size: 21047374, sha256: "c0d57d7ed227ec49001a395ed6bf7702d363c32004f94464c723d950fd54917b",
+        url: "https://huggingface.co/neilonix88/DuplexTurn/resolve/9083f0c1e10cd5409970276155f318883be490cc/weights/duplexturn-nano/onnx/duplexturn_nano_v21_eou_int8.onnx" },
+];
+
 /// What earlier versions downloaded and nothing reads any more.
 pub const RETIRED: &[&str] = &["parakeet/encoder.int8.onnx", "parakeet/decoder.int8.onnx", "parakeet/joiner.int8.onnx", "parakeet/tokens.txt"];

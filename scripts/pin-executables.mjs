@@ -1,13 +1,17 @@
 // After a release: `node scripts/pin-executables.mjs` writes executables.ts, the speech server's files a plugin installed
 // from the source fetches. They are the ones CI built, tried and put on the `release` branch, named by that branch's
-// commit now (its files never change) with each one's length and sha256.
+// commit now (its files never change) with each one's length and sha256. With a commit as its argument it takes that one:
+// a release prepared before it is pushed.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 
 const git = (...args) => execFileSync("git", args, { maxBuffer: 1 << 28 });
-git("fetch", "-q", "origin", "release");
-const commit = git("rev-parse", "FETCH_HEAD").toString().trim();
+const [prepared] = process.argv.slice(2);
+if (prepared === undefined) git("fetch", "-q", "origin", "release");
+const commit = git("rev-parse", prepared ?? "FETCH_HEAD")
+	.toString()
+	.trim();
 const subject = git("log", "-1", "--format=%s", commit).toString().trim();
 const files = git("ls-tree", "--name-only", commit, "bin/").toString().trim().split("\n").sort();
 if (files.length !== 6) throw new Error(`the release branch holds ${files.join(", ")}`);

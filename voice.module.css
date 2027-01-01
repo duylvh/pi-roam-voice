@@ -11,7 +11,7 @@
 	position: relative;
 }
 
-.mute[aria-pressed="true"] {
+.mute[data-voice-mute="on"] {
 	color: var(--semantic-color-text-negative);
 }
 
@@ -45,6 +45,11 @@
 		transform 70ms linear,
 		box-shadow 70ms linear,
 		background 300ms;
+}
+
+/* The light says that it is on: no pressed square behind it. */
+.button[data-voice-button="on"]::before {
+	background: none;
 }
 
 .orb[data-phase="listening"] {
@@ -182,4 +187,321 @@
 		flex: 1;
 		min-block-size: var(--semantic-dimension-size-x-large);
 	}
+}
+
+/* A field of the sheet that makes a voice: its label over it. */
+.field {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+
+/* A list with a line between its rows: the downloads, the models, the voices. */
+.list {
+	display: flex;
+	flex-direction: column;
+	gap: 0;
+}
+
+.item {
+	position: relative;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0 0.75rem;
+	min-block-size: 3.5rem;
+	padding-block: 0.5rem;
+	border-block-end: 1px solid var(--semantic-color-border-secondary, color-mix(in srgb, currentColor 16%, transparent));
+}
+
+.itemMain {
+	display: flex;
+	flex: 1;
+	min-inline-size: 0;
+	align-items: center;
+	gap: 0.75rem;
+	min-block-size: 2.5rem;
+	cursor: pointer;
+}
+
+/* A radio without its dot is no higher or lower than one with it. */
+.itemMain > [role="radiogroup"] {
+	display: flex;
+}
+
+.itemMain:has([data-disabled]) {
+	cursor: default;
+}
+
+.itemWords {
+	display: flex;
+	flex-direction: column;
+	min-inline-size: 0;
+}
+
+.itemName {
+	font-size: 1rem;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.itemLine {
+	font-size: 0.8125rem;
+	line-height: 1.35;
+	color: var(--semantic-color-text-secondary);
+}
+
+.item[data-state="unsupported"] {
+	opacity: 0.6;
+}
+
+.itemEnd {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-end;
+	gap: 0.125rem;
+}
+
+.itemState {
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}
+
+.itemAct {
+	padding: 0;
+	border: 0;
+	background: none;
+	font: inherit;
+	font-size: 0.8125rem;
+	color: var(--semantic-color-text-link, var(--semantic-color-text-secondary));
+	cursor: pointer;
+}
+
+.itemActs {
+	display: flex;
+	flex-basis: 100%;
+	gap: 0.5rem;
+	padding-inline-start: 2rem;
+	padding-block-end: 0.25rem;
+}
+
+/* What went wrong in a row. */
+.item[data-state="failed"] .itemLine,
+.item[data-state="failed"] .itemState {
+	color: var(--semantic-color-text-negative);
+}
+
+/* How far a row's download is: along its lower edge. */
+.bar {
+	position: absolute;
+	inset-block-end: -1px;
+	inset-inline-start: 0;
+	block-size: 2px;
+	background: var(--semantic-color-text-link, #5b6cff);
+	transition: inline-size 600ms linear;
+}
+
+.listActs {
+	display: flex;
+	justify-content: flex-end;
+	gap: var(--semantic-dimension-space-gap-small);
+	padding-block: 1rem 0.5rem;
+}
+
+.group {
+	margin: 1.25rem 0 0.25rem;
+	font-size: 0.875rem;
+	font-weight: 600;
+	color: var(--semantic-color-text-secondary);
+}
+
+.group:first-child {
+	margin-block-start: 0;
+}
+
+.more {
+	align-self: flex-start;
+	margin-block-start: 0.5rem;
+}
+
+@media (width < 48rem) {
+	.listActs > .touch {
+		flex: 1;
+		min-block-size: var(--semantic-dimension-size-x-large);
+	}
+}
+
+.page {
+	display: flex;
+	flex-direction: column;
+	gap: 1.5rem;
+}
+
+/* In a place, the rows about where it comes from stand right above it. */
+.page[data-speech-settings="place"] {
+	padding-block-start: 1rem;
+}
+
+.itemMain[data-plain] {
+	cursor: default;
+}
+
+.itemEnd[data-row] {
+	flex-direction: row;
+	align-items: center;
+	gap: 0.75rem;
+}
+
+.technical > summary {
+	padding-block: 0.5rem;
+	font-size: 0.875rem;
+	color: var(--semantic-color-text-secondary);
+	cursor: pointer;
+}
+
+.total {
+	display: flex;
+	flex-direction: column;
+	gap: 0.5rem;
+	padding-block-start: 1rem;
+}
+
+/* The row that adds a voice. */
+.add {
+	display: flex;
+	align-items: center;
+	gap: 0.75rem;
+	min-block-size: 3.5rem;
+	padding: 0;
+	border: 0;
+	background: none;
+	font: inherit;
+	font-size: 1rem;
+	color: var(--semantic-color-text-link, inherit);
+	cursor: pointer;
+}
+
+/* The two ways to add one, side by side. */
+.ways {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	gap: 0.75rem;
+}
+
+.way {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	gap: 0.5rem;
+	min-block-size: 6.5rem;
+	border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+	border-radius: 0.5rem;
+	background: none;
+	font: inherit;
+	font-size: 1rem;
+	color: inherit;
+	cursor: pointer;
+}
+
+.way:hover {
+	background: color-mix(in srgb, currentColor 6%, transparent);
+}
+
+.readHead {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+}
+
+.pick {
+	padding: 0.25rem 0.5rem;
+	border: 0;
+	background: none;
+	font: inherit;
+	font-size: 0.875rem;
+	color: var(--semantic-color-text-link, inherit);
+}
+
+.pick > option {
+	color: #000;
+	background: #fff;
+}
+
+.read {
+	margin: 0;
+	font-size: 1.1875rem;
+	line-height: 1.5;
+}
+
+.recorder {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 0.75rem;
+	padding-block: 0.5rem;
+}
+
+.level {
+	--level: 0;
+	inline-size: 100%;
+	block-size: 6px;
+	border-radius: 3px;
+	background:
+		linear-gradient(#2fb36b, #2fb36b) 0 0 / calc(var(--level) * 100%) 100% no-repeat,
+		color-mix(in srgb, currentColor 14%, transparent);
+}
+
+.level:not([data-on]) {
+	visibility: hidden;
+}
+
+/* Record: a red disc in a ring; while it runs, a square. */
+.record {
+	display: grid;
+	place-items: center;
+	inline-size: 4.5rem;
+	block-size: 4.5rem;
+	padding: 0;
+	border: 3px solid color-mix(in srgb, currentColor 45%, transparent);
+	border-radius: 50%;
+	background: none;
+	color: inherit;
+	cursor: pointer;
+}
+
+.record::before {
+	content: "";
+	inline-size: 3.25rem;
+	block-size: 3.25rem;
+	border-radius: 50%;
+	background: #e5484d;
+	transition: all 150ms;
+}
+
+.record[data-on]::before {
+	inline-size: 1.75rem;
+	block-size: 1.75rem;
+	border-radius: 0.375rem;
+}
+
+.count {
+	font-variant-numeric: tabular-nums;
+	color: var(--semantic-color-text-secondary);
+}
+
+.count[data-enough] {
+	color: #2fb36b;
+}
+
+.listen {
+	display: flex;
+	align-items: center;
+	gap: 0.5rem;
+}
+
+.wide {
+	inline-size: 100%;
+	min-block-size: var(--semantic-dimension-size-x-large);
 }

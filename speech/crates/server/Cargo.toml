@@ -1,16 +1,19 @@
 [package]
 name = "pi-speech"
-version = "0.2.0"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 description = "Pi Roam's speech server: one executable, on this machine"
 
 [dependencies]
 speech-engine = { path = "../engine" }
+qwen-engine = { path = "../qwen" }
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 serde_json = "1"
+base64 = "0.22"
+getrandom = "0.3"
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-std", "io-util"] }
 # ring rather than the default aws-lc: smaller, and no CMake on any system it is built on.

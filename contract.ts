@@ -33,6 +33,8 @@ import {
 	str,
 	union,
 	viewer,
+	WorkspaceId,
+	whileFollowed,
 } from "@earendil-works/pi-roam/v1";
 import { ConversationKey, toolSwitches } from "@earendil-works/pi-roam/v1/harness";
 import { messages } from "./messages.ts";
@@ -53,7 +55,19 @@ export const Language = str({ min: 2, max: 20, pattern: "^[A-Za-z]{2,3}(-[A-Za-z
 /** A language somebody speaks, by the speech server's id for it ("vi", "zh-Hans"). */
 export const HeardLanguage = str({ min: 2, max: 20, pattern: "^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8}){0,3}$" });
 
-/** The speech server's voices and languages, with its defaults. */
+/**
+ * Qwen's voices, once it can be used, and their languages: those that come with the speech server, then those made of a
+ * recording by somebody who manages this Pi (`made`: these can be deleted).
+ */
+export const QwenVoices = obj({
+	/** `language`: its recording's; "": not known. */
+	voices: arr(obj({ id: str(), name: str(), made: bool(), language: str() })),
+	languages: arr(obj({ id: str(), name: str() })),
+	defaultLanguage: str(),
+});
+export type QwenVoices = Static<typeof QwenVoices>;
+
+/** The speech server's voices and languages, with its defaults; `qwen`: null while nobody can use them. */
 export const Voices = obj({
 	voices: arr(obj({ id: str(), name: str() })),
 	languages: arr(obj({ id: str(), name: str() })),
@@ -61,8 +75,53 @@ export const Voices = obj({
 	heard: opt(arr(obj({ id: str(), name: str() }))),
 	defaultVoice: str(),
 	defaultLanguage: str(),
+	qwen: union([QwenVoices, nul()]),
 });
 export type Voices = Static<typeof Voices>;
+
+/** The speech engines by their names in what is stored: Supertonic and Qwen. */
+export const Model = oneOf("supertonic", "qwen");
+export type Model = Static<typeof Model>;
+
+/** What speaks, for everyone on this Pi: the model, and the voice chosen last for each; "": none was. */
+export const Speaker = obj({ model: Model, supertonic: str(), qwen: str() });
+export type Speaker = Static<typeof Speaker>;
+
+/** What voice mode downloads: the speech recognizer (Parakeet, always needed) and the speech engines (one at least). */
+export const PARTS = ["parakeet", "supertonic", "qwen"] as const;
+export type Part = (typeof PARTS)[number];
+export const SPEAKERS = ["supertonic", "qwen"] as const;
+
+/** Their sizes in bytes, to say before anything is downloaded. */
+export const PART_BYTES: Readonly<Record<Part, number>> = {
+	parakeet: 760_555_950,
+	supertonic: 401_276_744,
+	qwen: 2_017_148_624,
+};
+
+/**
+ * What ends an utterance: `pause`, a fixed pause (each person's `PausePreference`); `smart`, that who speaks sounds
+ * finished, a small model says, and in any case `LongestPreference`. Without that model it is the fixed pause.
+ */
+export const Ends = oneOf("pause", "smart");
+export type Ends = Static<typeof Ends>;
+
+/**
+ * How far a part is on the speech server's machine: `none` (no server answers, or an older one), `missing` (not
+ * downloaded), `downloading` (`done` of `total` bytes), `checking` (Qwen: tried out), `ready`, `slow` (Qwen: there, but
+ * the machine takes `factor` seconds for a second of speech), `unsupported` (Qwen: its processor can't), `failed`
+ * (`problem`).
+ */
+export const PartState = obj({
+	state: oneOf("none", "missing", "downloading", "checking", "ready", "slow", "unsupported", "failed"),
+	done: num(),
+	total: num(),
+	factor: num(),
+	problem: union([str(), nul()]),
+});
+export type PartState = Static<typeof PartState>;
+export const PartStates = obj({ parakeet: PartState, supertonic: PartState, qwen: PartState });
+export type PartStates = Static<typeof PartStates>;
 
 /**
  * Why the speech server can't be used: it doesn't answer (`detail`: why), it refuses the token, it is no pi-speech, it
@@ -73,8 +132,8 @@ export const ServiceFailure = obj({ kind: oneOf("unreachable", "token", "other",
 export type ServiceFailure = Static<typeof ServiceFailure>;
 
 /**
- * A person's voice: one of the speech server's, the speed, and the language it speaks. `engine` is always `ENGINE`: it is
- * from versions whose speech service had several, and dropping it would change what is stored.
+ * A person's voice: one of the speech server's, the speed, and the language it speaks. `engine`: `ENGINE` or `QWEN`
+ * (older versions stored others: the default voice then).
  */
 export const VoiceChoice = obj({
 	engine: VoiceId,
@@ -84,8 +143,11 @@ export const VoiceChoice = obj({
 });
 export type VoiceChoice = Static<typeof VoiceChoice>;
 
-/** The `engine` of every `VoiceChoice`. */
+/** The `engine` of the Supertonic voices, Supertonic's, there on every Pi that has voice mode. */
 export const ENGINE = "supertonic";
+
+/** The `engine` of the Qwen voices, Qwen3-TTS's, made of recordings, where an admin added them. */
+export const QWEN = "qwen";
 
 /**
  * What the speech server that ships with the plugin is doing: `supported` where the plugin has one for this machine;
@@ -157,8 +219,38 @@ const SpeechKindV2 = SpeechKindV1.evolve((e) =>
  * token stays in Secrets). `asked`: somebody chose this machine (`setOwn`); only then it starts and
  * downloads its models: once a person accepted the voices' licence (`VoiceService`'s `setUp`).
  */
-export const SpeechKind = SpeechKindV2.evolve((e) =>
+const SpeechKindV3 = SpeechKindV2.evolve((e) =>
 	e.addState("asked", bool()).changeTick("read", { gives: ["url", "tokenSet", "own", "ownProgress", "asked"] }),
+);
+
+/**
+ * Version 4: one may also live in another place, with a model and a voice of its own, for that place and what is below it
+ * (`global`: false; a game lab's). All share Pi's one server and its downloads: where it runs is Global's alone, and
+ * refused on another. `speaker`: what was chosen for it; null: nothing, it speaks as Global's does.
+ */
+const SpeechKindV4 = SpeechKindV3.evolve(
+	(e) =>
+		e
+			.addState("global", bool())
+			.addState("speaker", union([Speaker, nul()]))
+			.addMethod("choose", obj({ model: union([Model, nul()]), voice: opt(VoiceId) }), nul())
+			.changeTick("read", { gives: ["url", "tokenSet", "own", "ownProgress", "asked", "global", "speaker"] })
+			.changeTick("manage", {
+				gives: ["read", "setUrl", "setToken", "tokenDrop", "setOwn", "choose"],
+			}),
+	// One per place, the nearest counts: made with "Override here", as the sets of agents' tools.
+	{ make: { atLeast: { people: editor, agents: admin } }, override: true },
+);
+
+/** Version 5: what ends an utterance, for the whole Pi (`Ends`); Global's alone, as where it runs. */
+export const SpeechKind = SpeechKindV4.evolve((e) =>
+	e
+		.addState("ends", Ends)
+		.addMethod("setEnds", obj({ ends: Ends }), nul())
+		.changeTick("read", { gives: ["url", "tokenSet", "own", "ownProgress", "asked", "global", "speaker", "ends"] })
+		.changeTick("manage", {
+			gives: ["read", "setUrl", "setToken", "tokenDrop", "setOwn", "choose", "setEnds"],
+		}),
 );
 
 /** The speech service's id. */
@@ -184,11 +276,11 @@ export const NO_URL = "";
 
 /**
  * The speech service as people use it (on the server): its voices (null while it isn't set up or can't be used:
- * `failure` says why) and its version, how far it is set up (`setup`) and `setUp`, `refresh` asking it again, and `roomUrl`, a single-use address of
+ * `failure` says why) and its version, how far it is set up (`setup`) and its `parts`, `download` and `remove`, `refresh` asking it again, and `roomUrl`, a single-use address of
  * a conversation's voice room for the calling person, who may send to the conversation's agent.
  */
 export const VoiceService = voicePlugin.remote("service", {
-	version: 3,
+	version: 13,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({}),
@@ -203,21 +295,44 @@ export const VoiceService = voicePlugin.remote("service", {
 		manage: bool(),
 		/** How many bytes this machine's models take on the disk (0: none; 0 too for who may not manage it). */
 		stored: num(),
+		parts: PartStates,
+		/** What speaks in Global; null: nobody chose yet. */
+		speaker: union([Speaker, nul()]),
+		/** What ends an utterance on this Pi. */
+		ends: Ends,
 	},
 	methods: {
 		refresh: method(),
 		/**
-		 * Accepts the voices' licence for this Pi (kept with who did and when) and has this machine's speech server
-		 * download its models and start; again: tries what failed again. For whoever may manage the speech service.
+		 * Has `parts` downloaded, with those there already, in one go (the recognizer comes along). On this machine the first
+		 * one sets voice mode up, and Supertonic's accepts its licence for this Pi (kept with who did and when). Again: tries
+		 * what failed again. For whoever may manage the speech service.
 		 */
-		setUp: method(),
+		download: method(obj({ parts: arr(oneOf(...PARTS)) })),
 		/**
-		 * Stops this machine's speech server, deletes its models and forgets the acceptance: voice mode here is as
-		 * before its setup. Refused while it starts or downloads. For whoever may set it up.
+		 * Deletes speech engines. The last one takes the recognizer along, and voice mode here is as before its setup:
+		 * refused while it starts or downloads. Voices people made stay. For whoever may manage the speech service.
 		 */
-		removeModels: method(),
+		remove: method(obj({ parts: arr(oneOf(...SPEAKERS)) })),
+		/** Tries again how fast Qwen is on that machine; uses it although it was too slow. */
+		measureQwen: method(),
+		acceptQwen: method(),
+		/** Deletes a voice made of a recording. For whoever may manage the speech service. */
+		removeVoice: method(obj({ voice: VoiceId })),
 		roomUrl: method(obj({ session: SessionId, conversation: ConversationKey }), obj({ url: str() })),
+		/** The same before there is a session: a room of the caller's own, for the start page. */
+		startUrl: method(obj({}), obj({ url: str() })),
 	},
+});
+
+/** What speaks at a place: as its nearest Speech service says, else as Global's (null: nobody chose yet). */
+export const SpeakerAt = voicePlugin.remote("speaker", {
+	version: 1,
+	params: { workspace: WorkspaceId },
+	hostAddress: () => Server(),
+	admission: obj({}),
+	// Which service is nearest is told only while somebody looks.
+	state: { speaker: whileFollowed(union([Speaker, nul()])) },
 });
 
 /**
@@ -238,17 +353,19 @@ export const VoiceMode = voicePlugin.remote("mode", {
 	},
 });
 
-/** The person's voice; null: the speech service's default. */
-export const VoicePreference = voicePlugin.preference<VoiceChoice | null>("voice", {
+/** How the person hears it, whatever speaks: the language it speaks, and how fast (Supertonic). */
+export const Speaking = obj({ speed: num({ min: 0.5, max: 2 }), language: opt(Language) });
+export type Speaking = Static<typeof Speaking>;
+export const SpeakingPreference = voicePlugin.preference<Speaking | null>("speaking", {
 	version: 1,
-	schema: union([VoiceChoice, nul()]),
+	schema: union([Speaking, nul()]),
 	default: null,
 });
 
-/** The language the person speaks, heard with TinyASR; null: Parakeet, which finds out among its 25. */
-export const HeardPreference = voicePlugin.preference<string | null>("heard", {
+/** The person's voice of before one was chosen for the whole Pi: its speed and language still count (`speakingOf`). */
+export const VoicePreference = voicePlugin.preference<VoiceChoice | null>("voice", {
 	version: 1,
-	schema: union([HeardLanguage, nul()]),
+	schema: union([VoiceChoice, nul()]),
 	default: null,
 });
 
@@ -257,6 +374,13 @@ export const MIN_PAUSE = 0.5;
 export const MAX_PAUSE = 2;
 export const DEFAULT_PAUSE = 0.8;
 
+/** The language the person speaks, heard with TinyASR; null: Parakeet, which finds out among its 25. */
+export const HeardPreference = voicePlugin.preference<string | null>("heard", {
+	version: 1,
+	schema: union([HeardLanguage, nul()]),
+	default: null,
+});
+
 /** The person's pause before what they said is sent. */
 export const PausePreference = voicePlugin.preference<number>("pause", {
 	version: 1,
@@ -264,11 +388,30 @@ export const PausePreference = voicePlugin.preference<number>("pause", {
 	default: DEFAULT_PAUSE,
 });
 
+/** With `Ends`' `smart`: the longest a person can pause before what they said is sent, whatever it sounds like. */
+export const LongestPreference = voicePlugin.preference<number>("longest", {
+	version: 1,
+	schema: num({ min: MIN_PAUSE, max: MAX_PAUSE }),
+	default: MAX_PAUSE,
+});
+
 /** `WS <ROOM_PATH>/<session>/<conversation>`: the person's voice room of a conversation (a single-use address). */
 export const ROOM_PATH = voicePlugin.route("room");
 
+/** `WS <START_PATH>`: a voice room of the person's own before there is a session (a single-use address). */
+export const START_PATH = voicePlugin.route("start");
+
 /** `GET <SAMPLE_PATH>?voice&speed&language`: a short sample of a voice as audio/wav, for a signed-in person. */
 export const SAMPLE_PATH = voicePlugin.route("sample");
+
+/** `POST <VOICE_PATH>` `{ name, text, audio }` (a WAV file in base64): a voice for this Pi of a recording, by who manages it. */
+export const VOICE_PATH = voicePlugin.route("voice");
+
+/** `POST <TRANSCRIPT_PATH>` with a WAV file: `{ text }`, what the recording says. */
+export const TRANSCRIPT_PATH = voicePlugin.route("transcript");
+
+/** The largest recording (30 s of mono at 24 kHz and 16 bits, as the page sends it) in bytes, in base64 or not. */
+export const MAX_RECORDING_BYTES = 4_000_000;
 
 /** `POST <LOG_PATH>` `{ client, events: [{ t, message }] }`: the page's voice diagnostics, into the server's log. */
 export const LOG_PATH = voicePlugin.route("log");
@@ -280,6 +423,13 @@ export const TOKEN_PATH = voicePlugin.route("token");
 export const SAMPLE_TEXT: Readonly<Record<string, string>> = {
 	de: "Hallo! So klinge ich, wenn ich dir meine Antworten vorlese.",
 	en: "Hi. This is how I sound when I read my answers to you.",
+	es: "¡Hola! Así sueno cuando te leo mis respuestas.",
+	fr: "Bonjour ! Voilà ma voix quand je te lis mes réponses.",
+	it: "Ciao! Ecco la mia voce quando ti leggo le mie risposte.",
+	pt: "Olá! É assim que eu soo quando leio as minhas respostas para você.",
+	ru: "Привет! Вот так я звучу, когда читаю тебе свои ответы.",
+	ja: "こんにちは。答えを読み上げるときは、こんな声です。",
+	ko: "안녕하세요. 답변을 읽어 드릴 때 제 목소리는 이렇습니다.",
 };
 
 /** The longest text one speech request synthesizes: the page sends a sentence or two at a time. */

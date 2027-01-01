@@ -1,10 +1,18 @@
 // The voice room's wire, as the page speaks it: p2's voice plugin's protocol (apps/p2/plugins/voice/protocol.ts),
 // the parts the browser uses. The room is the speech service's (pi-speech's `/room`), bridged by the lab's server.
 
+/**
+ * What ends an utterance (`vad`): `silence` seconds; with `turn`, that it sounds finished, `silence` at most, and `fixed`
+ * seconds while the model for that doesn't answer.
+ */
+export type UtteranceEnd = { readonly silence: number; readonly turn: boolean; readonly fixed?: number };
+
 /** What the page sends the room as text (p2's voice protocol; the lab's bridge drops anything else). */
 export type RoomCommand =
 	| { type: "reset" }
-	| { type: "vad"; silence: number }
+	| ({ type: "vad" } & UtteranceEnd)
+	/** The page's log, which the bridge keeps. */
+	| ({ type: "log" } & LogBatch)
 	| { type: "config"; voice?: string; speed?: number; language?: string }
 	| { type: "speak"; id: string; text: string }
 	| { type: "cancel"; id?: string }
@@ -37,6 +45,7 @@ export type RoomEvent =
 	| { type: "config"; voice: string; speed: number | null; language?: string }
 	| { type: "speak_ack"; id: string; duplicate: boolean }
 	/** This connection's pause was set (from its next utterance on). */
+	| ({ type: "log" } & LogBatch)
 	| { type: "vad"; silence: number }
 	/** The recognizer of this connection's language is loaded. */
 	| { type: "hear"; language: string | null }
@@ -46,7 +55,8 @@ export type RoomEvent =
 	| { type: "talking"; participant: string; on: boolean }
 	| { type: "speech_start" }
 	| { type: "speech_end" }
-	| { type: "final"; text: string; ms: number }
+	/** `why`: why it ended and how it sounded, for the log; `unfinished`: more must come; `silence`: seconds since its last word. */
+	| { type: "final"; text: string; ms: number; why?: string; unfinished?: boolean; silence?: number }
 	/** The utterance in progress so far, decoded (never after its final). */
 	| { type: "interim"; text: string; ms: number }
 	| { type: "error"; code: string; message: string; id?: string };

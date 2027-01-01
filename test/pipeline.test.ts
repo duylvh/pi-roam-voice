@@ -9,8 +9,10 @@ import type { ConversationView } from "@earendil-works/pi-roam/v1/web";
 import { responses } from "../voice/answers.ts";
 import { BargeInDetector, Pcm16kResampler } from "../voice/barge-in.ts";
 import { CANDIDATE_START_MS, Interruption, type InterruptionState, isEcho, meaningful } from "../voice/interruption.ts";
-import { bargeInPhase } from "../voice/policy.ts";
+import { bargeInPhase, endNow } from "../voice/policy.ts";
 import { parseRoomFrame } from "../voice/protocol.ts";
+import { Resampler } from "../voice/resample.ts";
+import { Lateness, Reserve } from "../voice/reserve.ts";
 import { isStopCommand, SpeechChunker, speakable } from "../voice/speech-text.ts";
 import { PendingTranscripts, type TranscriptTarget } from "../voice/transcripts.ts";
 
@@ -321,6 +323,7 @@ describe("voice interruption by words", () => {
 			cutSpeech: () => did.push("cut speech"),
 			stopRun: () => did.push("stop run"),
 			dropStream: () => did.push("drop stream"),
+			release: () => {},
 			log: () => {},
 			now: () => now,
 		});
@@ -493,6 +496,137 @@ describe("voice answers read while they stream", () => {
 		assert.deepEqual(chunker.push(calling?.text ?? "", calling?.closed), ["I will hand this to a doer."]);
 		// Text after the call continues where the chunker stopped.
 		assert.deepEqual(chunker.push(`${calling?.text}\nDone. It works.`, true), ["Done.", "It works."]);
+	});
+});
+
+describe("speech at the sound card's rate", () => {
+	it("is the same in pieces as in one, and a tone stays that tone, without noise", () => {
+		for (const to of [48_000, 44_100, 16_000]) {
+			const tone = Float32Array.from(
+				{ length: 24_000 },
+				(_, n) => 0.5 * Math.sin((2 * Math.PI * 3000 * n) / 24_000),
+			);
+			const whole = new Resampler(24_000, to).push(tone, true);
+			assert.ok(Math.abs(whole.length - to) <= 1, `${to}: ${whole.length}`);
+			const pieces = new Resampler(24_000, to);
+			const parts: number[] = [];
+			for (let at = 0, n = 0; at < tone.length; n++) {
+				const next = Math.min(tone.length, at + [1, 77, 1920, 5][n % 4]!);
+				parts.push(...pieces.push(tone.subarray(at, next), next === tone.length));
+				at = next;
+			}
+			assert.deepEqual(parts, [...whole]);
+			let worst = 0;
+			for (let n = 200; n < whole.length - 200; n++)
+				worst = Math.max(worst, Math.abs(whole[n]! - 0.5 * Math.sin((2 * Math.PI * 3000 * n) / to)));
+			assert.ok(worst < 1e-4, `${to}: ${worst}`);
+		}
+	});
+});
+
+describe("what ends an utterance", () => {
+	it("is a pause alone while the microphone may hear the agent", () => {
+		const smart = { silence: 2, turn: true, fixed: 0.8 };
+		assert.deepEqual(endNow(smart, true), { silence: 0.8, turn: false });
+		assert.equal(endNow(smart, false), smart);
+		const pause = { silence: 1.2, turn: false };
+		assert.equal(endNow(pause, true), pause);
+	});
+});
+
+describe("speech that comes too slowly", () => {
+	const RATE = 1000;
+	/** Words of 0.3 to 0.5 s with 0.1 s between them, a sentence every 8 words with 0.3 s after it. */
+	const speech = (words: number) =>
+		Float32Array.from(
+			Array.from({ length: words }, (_, n) => [
+				...new Array<number>(300 + (n % 3) * 100).fill(0.3),
+				...new Array<number>(n % 8 === 7 ? 300 : 100).fill(0),
+			]).flat(),
+		);
+
+	/** Plays `samples` that arrive in 80 ms pieces, `speed(t)` seconds of speech in a second: when what was heard. */
+	function listen(samples: Float32Array, speed: (at: number) => number, lateness = new Lateness()) {
+		const reserve = new Reserve(RATE, lateness);
+		const played: { from: number; start: number; count: number }[] = [];
+		let [now, arrived, given, until] = [0, 0, 0, 0];
+		let next = 0;
+		const take = (more: boolean) => {
+			const part = reserve.take(Math.max(0, until - now), more);
+			if (part === undefined) return;
+			assert.deepEqual([part[0], part.at(-1)], [samples[given], samples[given + part.length - 1]], "in order");
+			const from = Math.max(until, now);
+			played.push({ from, start: given, count: part.length });
+			until = from + part.length / RATE;
+			given += part.length;
+		};
+		for (; given < samples.length; now += 0.01) {
+			assert.ok(now < 600, "it never ends");
+			while (arrived < samples.length && now >= next) {
+				reserve.push(samples.slice(arrived, arrived + 80), now);
+				arrived += 80;
+				next += 0.08 / speed(now);
+			}
+			take(arrived < samples.length);
+		}
+		const pauses = played.flatMap(({ from, start }, n) => {
+			const before = played[n - 1];
+			const seconds = before === undefined ? 0 : from - (before.from + before.count / RATE);
+			// In a word: both sides of it are loud.
+			return seconds > 0.02 ? [{ seconds, inWord: samples[start - 1]! > 0 && samples[start]! > 0 }] : [];
+		});
+		return { pauses, first: played[0]!.from, end: until };
+	}
+
+	it("plays at once and without a pause what comes fast", () => {
+		const heard = listen(speech(60), () => 2.5);
+		assert.deepEqual(heard.pauses, []);
+		assert.ok(heard.first < 0.2, String(heard.first));
+	});
+
+	it("starts sooner once speech came evenly, and later again after it came late", () => {
+		const page = new Lateness();
+		const [first, second] = [listen(speech(20), () => 4, page), listen(speech(20), () => 4, page)];
+		assert.ok(second.first <= 0.03 && second.first < first.first, `${first.first} ${second.first}`);
+		// A machine busy for a moment: 0.8 s without a piece, early in the answer.
+		const late = listen(speech(20), (at) => (at > 0.09 && at < 0.2 ? 0.1 : 4), page);
+		assert.ok(late.pauses.length === 1, JSON.stringify(late.pauses));
+		const after = listen(speech(20), (at) => (at > 0.09 && at < 0.2 ? 0.1 : 4), page);
+		assert.deepEqual(after.pauses, [], "now it has that much in hand");
+		for (let n = 0; n < 6; n++) listen(speech(20), () => 4, page);
+		assert.ok(listen(speech(20), () => 4, page).first <= 0.03, "forgotten after some even answers");
+	});
+
+	it("pauses seldom and only between words where it comes a little too slowly", () => {
+		for (const speed of [0.95, 0.85, 0.7]) {
+			const samples = speech(60);
+			const { pauses, end } = listen(samples, () => speed);
+			assert.ok(pauses.length <= 9, `${speed}: ${pauses.length} pauses`);
+			assert.ok(pauses.length >= 1);
+			assert.deepEqual(
+				pauses.filter((pause) => pause.inWord),
+				[],
+				`${speed}`,
+			);
+			assert.ok(
+				end < samples.length / RATE / speed + 8,
+				`${speed}: ${end} s, no longer than it takes, for ${samples.length / RATE} s; ${JSON.stringify(pauses.map((pause) => +pause.seconds.toFixed(2)))}`,
+			);
+		}
+	});
+
+	it("stops between words when a machine gets slow in the middle, and flows again once it is fast", () => {
+		const { pauses } = listen(speech(120), (at) => (at > 6 && at < 30 ? 0.6 : 2));
+		assert.ok(pauses.length >= 1 && pauses.length <= 7, JSON.stringify(pauses));
+		assert.ok(pauses.filter((pause) => pause.inWord).length === 0, JSON.stringify(pauses));
+	});
+
+	it("plays all that is there once nothing more comes", () => {
+		const reserve = new Reserve(RATE);
+		reserve.push(new Float32Array(100).fill(0.3), 0);
+		assert.equal(reserve.take(0, true), undefined);
+		assert.equal(reserve.take(0, false)?.length, 100);
+		assert.equal(reserve.take(0, false), undefined);
 	});
 });
 

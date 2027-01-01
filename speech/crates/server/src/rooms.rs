@@ -1,17 +1,24 @@
 //! Voice rooms (`WS /room`): one owner-controlled speaker, many listeners, people heard by each other. Speech is made
 //! once per room and sent to everyone; microphones are relayed, never mixed. README.md specifies the protocol.
+//!
+//! **Qwen's voices** say what waits in one go, a few sentences at most, and while they are heard the next sentences
+//! gather (`Inner::next`): together they sound better than one by one. The next go begins early enough to leave no gap.
+//! Where more waits than one go takes, several are made together, which is less work: each still starts and ends by itself.
 
-use crate::api::{parse_speed, refuse, resolve, resolve_language, valid_id, voice_id, App, ENGINE};
-use crate::listen::{asked_silence, parse_silence, rounded, samples, Finals};
+use crate::api::{parse_speed, refuse, resolve, resolve_language, valid_id, App};
+use crate::listen::{asked_silence, asked_turn, parse_silence, parse_turn, rounded, samples, Finals};
 use crate::segmenter::{Event, Segmenter, RATE};
 use crate::socket::{self, Bounds, Out};
-use crate::speech::{Say, Speech, NOT_READY};
+use crate::natural::{recorded_in, PIECE_CHARS, PIECE_SENTENCES, TOGETHER};
+use crate::speech::{Say, Speech, Voice, NOT_READY};
+use crate::text::{english_or_german, sentences};
+use crate::endings::{Answer, Endings};
 use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde_json::{json, Value};
-use speech_engine::{LANGUAGES, SAMPLE_RATE, VOICES};
+use speech_engine::{LANGUAGES, VOICES};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -57,13 +64,69 @@ struct Utterance {
     stop: Arc<AtomicBool>,
 }
 
+/// What is being said: one utterance, or several in one go, its audio sent as the first one's. `stop` ends what is made
+/// together with it, too.
+struct Current {
+    ids: Vec<String>,
+    voice: Voice,
+    language: &'static str,
+    stop: Arc<AtomicBool>,
+}
+
+impl Current {
+    fn start(&self) -> Value {
+        json!({ "id": self.ids[0], "engine": self.voice.engine(), "voice": self.voice.id(), "language": self.language, "sampleRate": self.voice.rate() })
+    }
+}
+
+/// How long the speech sent so far is still heard, by whoever plays it as it comes.
+#[derive(Default)]
+struct Heard {
+    until: Option<Instant>,
+}
+
+impl Heard {
+    fn left(&self) -> Duration {
+        self.until.map_or(Duration::ZERO, |until| until.saturating_duration_since(Instant::now()))
+    }
+
+    fn add(&mut self, length: Duration) {
+        let now = Instant::now();
+        self.until = Some(self.until.filter(|until| *until > now).unwrap_or(now) + length);
+    }
+}
+
+/// The characters of a turn beside another room: a sentence, or two short ones. With more the other waits too long; with
+/// one short sentence each, two rooms need more time than they speak (measured on 4 fast cores).
+const SHARE: usize = 45;
+
+/// What a room does next.
+enum Next {
+    /// Goes, one after another, each of one utterance or several.
+    Say(Vec<Vec<Utterance>>),
+    /// Something may be due after this long; more may come before.
+    Wait(Duration),
+    Rest,
+}
+
+/// Qwen's speech is made at most this far ahead: what is cancelled was not made for nothing, and a talker's words
+/// find the processor free.
+const AHEAD: Duration = Duration::from_secs(12);
+/// With less than this still to hear, the next go begins with what is there.
+const SHORT: Duration = Duration::from_secs(2);
+
 struct Inner {
     connections: Vec<Arc<Connection>>,
-    voice: &'static str,
+    voice: Voice,
     speed: Option<f32>,
     language: &'static str,
+    /// The answer last asked for, and the language it is in.
+    spoken: Option<(String, &'static str)>,
     pending: VecDeque<Utterance>,
-    current: Option<(String, &'static str, &'static str, Arc<AtomicBool>)>,
+    current: Option<Current>,
+    /// The ids of what is made together with it and comes after it.
+    together: Vec<String>,
+    heard: Heard,
     recent: VecDeque<String>,
     seen: HashSet<String>,
     /// Its last connection left: its worker ends.
@@ -127,11 +190,14 @@ impl Hub {
         Ok(())
     }
 
-    fn leave(&self, room: &Arc<Room>, connection: &Arc<Connection>) {
+    /// Whether the room is gone with it.
+    fn leave(&self, room: &Arc<Room>, connection: &Arc<Connection>) -> bool {
         let mut rooms = self.rooms.lock().unwrap();
-        if room.exit(connection) {
+        let empty = room.exit(connection);
+        if empty {
             rooms.remove(&room.id);
         }
+        empty
     }
 }
 
@@ -162,7 +228,7 @@ impl Inner {
     fn settings(&self) -> Value {
         // A 32-bit speed as the decimal it was given as.
         let speed = self.speed.map(rounded);
-        json!({ "engine": ENGINE, "voice": voice_id(self.voice), "speed": speed, "language": self.language })
+        json!({ "engine": self.voice.engine(), "voice": self.voice.id(), "speed": speed, "language": self.language })
     }
 
     fn broadcast(&self, message: &Value, skip: Option<&Arc<Connection>>) {
@@ -180,22 +246,109 @@ impl Inner {
         for utterance in gone {
             self.broadcast(&json!({ "type": "tts_done", "id": utterance.id, "cancelled": true }), None);
         }
-        if let Some((current, _, _, stop)) = &self.current {
-            if id.is_none_or(|id| current == id) {
-                stop.store(true, Ordering::SeqCst);
+        // Said in one go, they end in one go.
+        if let Some(current) = &self.current {
+            if id.is_none_or(|id| current.ids.iter().chain(&self.together).any(|one| one == id)) {
+                current.stop.store(true, Ordering::SeqCst);
+                self.heard = Heard::default();
             }
+        }
+        if id.is_none() {
+            self.heard = Heard::default();
         }
     }
 
-    fn configure(&mut self, body: &Value) -> Result<Value, String> {
+    /// Takes what to say next. `begins`: how long Qwen takes to its first sound; `shared`: another room speaks with it too, so
+    /// each says a sentence or two short ones, then lets the other.
+    fn next(&mut self, begins: Duration, shared: bool) -> Next {
+        let Some(first) = self.pending.front() else { return Next::Rest };
+        if matches!(first.say.voice, Voice::Quick(_)) {
+            return Next::Say(vec![self.pending.pop_front().into_iter().collect()]);
+        }
+        let left = self.heard.left();
+        // Nothing is heard: the first go alone, for its first sound's sake.
+        let most = if left.is_zero() || shared { 1 } else { TOGETHER };
+        let mut goes: Vec<usize> = vec![];
+        let mut taken = 0;
+        while goes.len() < most {
+            let (count, full) = if shared { (self.turn(left), true) } else { self.go(taken) };
+            // One that isn't full may still grow, and says so for itself alone.
+            if count == 0 || (!full && !goes.is_empty()) {
+                break;
+            }
+            let due = if full { AHEAD } else { SHORT.max(begins * 5 / 2) };
+            if left > due {
+                return Next::Wait(left - due);
+            }
+            goes.push(count);
+            taken += count;
+        }
+        Next::Say(goes.into_iter().map(|count| self.pending.drain(..count).collect()).collect())
+    }
+
+    /// How many of the waiting utterances make a turn while another room speaks too: one while nothing is heard, else as
+    /// many as give `SHARE` characters. Each turn costs the reading of the voice again, dear for a short sentence.
+    fn turn(&self, left: Duration) -> usize {
+        let most = self.go(0).0;
+        let mut chars = 0;
+        let enough = self.pending.iter().take(most).position(|one| {
+            chars += one.say.texts[0].chars().count();
+            left.is_zero() || chars >= SHARE
+        });
+        enough.map_or(most, |last| last + 1)
+    }
+
+    /// How many of the waiting utterances from `from` on go together, and whether nothing that comes later would.
+    fn go(&self, from: usize) -> (usize, bool) {
+        let mut waiting = self.pending.iter().skip(from);
+        let Some(first) = self.pending.get(from) else { return (0, false) };
+        let (mut count, mut said, mut chars) = (0, 0, 0);
+        for utterance in &mut waiting {
+            let text = &utterance.say.texts[0];
+            let (more, length) = (sentences(text).len(), text.chars().count());
+            let same = utterance.say.voice == first.say.voice && utterance.say.language == first.say.language;
+            if count > 0 && (!same || said + more > PIECE_SENTENCES || chars + 1 + length > PIECE_CHARS) {
+                return (count, true);
+            }
+            (count, said, chars) = (count + 1, said + more, chars + 1 + length);
+        }
+        (count, said >= PIECE_SENTENCES)
+    }
+
+    /// Tells everyone that `go` begins, as what is said now.
+    fn start(&mut self, go: &[Utterance], stop: &Arc<AtomicBool>) {
+        let ids = go.iter().map(|one| one.id.clone()).collect();
+        let current = Current { ids, voice: go[0].say.voice.clone(), language: go[0].say.language, stop: stop.clone() };
+        let mut message = current.start();
+        message["type"] = "tts_start".into();
+        self.broadcast(&message, None);
+        self.current = Some(current);
+    }
+
+    /// Tells everyone that each of `ids` ended: whether it was cancelled, or why it failed.
+    fn end(&self, ids: &[String], result: &Result<bool, String>) {
+        for id in ids {
+            let message = match result {
+                Ok(cancelled) => json!({ "type": "tts_done", "id": id, "cancelled": cancelled }),
+                Err(error) => json!({ "type": "tts_error", "id": id, "code": "synthesis_failed", "message": error }),
+            };
+            self.broadcast(&message, None);
+        }
+    }
+
+    fn configure(&mut self, speech: &Speech, body: &Value) -> Result<Value, String> {
         let present = |key: &str| body.get(key).filter(|value| !value.is_null());
         // Only speed or language changes: the voice stays.
         let voice = match (present("engine"), present("voice")) {
-            (None, None) => self.voice,
-            (engine, voice) => resolve(engine, voice)?,
+            (None, None) => self.voice.clone(),
+            (engine, voice) => resolve(speech, engine, voice)?,
         };
         let speed = if body.get("speed").is_some() { parse_speed(body.get("speed"))? } else { self.speed };
-        let language = if present("language").is_some() { resolve_language(body.get("language"))? } else { self.language };
+        let language = match present("language") {
+            // One the new voice doesn't speak gives way to its own.
+            None => voice.languages().iter().find(|(code, _)| *code == self.language).unwrap_or(&voice.languages()[0]).0,
+            language => resolve_language(&voice, language)?,
+        };
         (self.voice, self.speed, self.language) = (voice, speed, language);
         let mut message = self.settings();
         message["type"] = "config".into();
@@ -217,10 +370,46 @@ impl Inner {
                 self.seen.remove(&old);
             }
         }
-        let say = Say { text: text.into(), voice: self.voice, speed: self.speed, language: self.language };
+        // Qwen is told the language of its voice, unless an answer is surely in another one: from its first long sentence
+        // that is, to its end.
+        let answer = id.rsplit_once('-').map_or(id, |(answer, _)| answer);
+        let before = self.spoken.take().filter(|(of, _)| of == answer).map(|(_, language)| language);
+        let language = match &self.voice {
+            Voice::Quick(_) => self.language,
+            Voice::Natural(voice) => {
+                let sure = (text.chars().filter(|c| c.is_alphabetic()).count() >= SURE).then(|| english_or_german(text)).flatten();
+                sure.or(before).unwrap_or_else(|| spoken_by(voice, self.language))
+            }
+        };
+        self.spoken = Some((answer.into(), language));
+        let say = Say { texts: vec![text.into()], voice: self.voice.clone(), speed: self.speed, language, heard: Duration::ZERO };
         self.pending.push_back(Utterance { id: id.into(), say, stop: Arc::default() });
         Ok(true)
     }
+}
+
+/// Letters in a sentence that leave no doubt about its language.
+const SURE: usize = 40;
+
+/// The language a voice speaks where `set` is: its recording's, unless another one than English and German is set, which
+/// says what is wanted.
+fn spoken_by(voice: &str, set: &'static str) -> &'static str {
+    recorded_in(voice).filter(|_| matches!(set, "en" | "de")).unwrap_or(set)
+}
+
+/// The texts of `go` as one, each ending as a sentence.
+fn joined(go: &[Utterance]) -> String {
+    let mut out = String::new();
+    for one in go {
+        if out.ends_with(char::is_alphanumeric) {
+            out.push('.');
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&one.say.texts[0]);
+    }
+    out
 }
 
 impl Room {
@@ -229,11 +418,14 @@ impl Room {
             id: id.into(),
             inner: Mutex::new(Inner {
                 connections: vec![],
-                voice: VOICES[0].0,
+                voice: Voice::Quick(VOICES[0].0),
                 speed: None,
                 language: LANGUAGES[0].0,
+                spoken: None,
                 pending: VecDeque::new(),
                 current: None,
+                together: vec![],
+                heard: Heard::default(),
                 recent: VecDeque::new(),
                 seen: HashSet::new(),
                 over: false,
@@ -247,49 +439,64 @@ impl Room {
     /// Says the room's utterances one after another, until the room is gone.
     async fn work(room: Arc<Self>, speech: Arc<Speech>) {
         loop {
+            let begins = Duration::from_millis(speech.begins.load(Ordering::Relaxed));
             let next = {
                 let mut inner = room.inner.lock().unwrap();
-                let next = inner.pending.pop_front();
-                if let Some(utterance) = &next {
-                    let (id, say) = (&utterance.id, &utterance.say);
-                    inner.current = Some((id.clone(), say.voice, say.language, utterance.stop.clone()));
-                    inner.broadcast(&json!({ "type": "tts_start", "id": id, "engine": ENGINE, "voice": voice_id(say.voice),
-                                             "language": say.language, "sampleRate": SAMPLE_RATE }), None);
+                let next = inner.next(begins, speech.shared(&room.id));
+                if let Next::Say(goes) = &next {
+                    inner.start(&goes[0], &goes[0][0].stop);
+                    inner.together = goes[1..].iter().flatten().map(|one| one.id.clone()).collect();
                 }
                 next
             };
             match next {
-                Some(utterance) => room.say(&speech, utterance).await,
+                Next::Say(goes) => room.say(&speech, goes).await,
+                Next::Wait(time) => {
+                    let _ = tokio::time::timeout(time, room.wake.notified()).await;
+                }
                 // `notify_one` keeps a wake that comes before this wait; the last connection's `exit` wakes it too.
-                None if room.inner.lock().unwrap().over => return,
-                None => room.wake.notified().await,
+                Next::Rest if room.inner.lock().unwrap().over => return,
+                Next::Rest => room.wake.notified().await,
             }
         }
     }
 
-    async fn say(&self, speech: &Arc<Speech>, utterance: Utterance) {
-        let Utterance { id, say, stop } = utterance;
-        let (chunks, mut heard) = mpsc::unbounded_channel::<Vec<u8>>();
+    /// Says `goes`, made together: each starts and ends for the listeners as if alone.
+    async fn say(&self, speech: &Arc<Speech>, goes: Vec<Vec<Utterance>>) {
+        let ids: Vec<Vec<String>> = goes.iter().map(|go| go.iter().map(|one| one.id.clone()).collect()).collect();
+        let first = &goes[0][0];
+        let (stop, rate) = (first.stop.clone(), first.say.voice.rate());
+        let heard_before = self.inner.lock().unwrap().heard.left();
+        let say = Say { texts: goes.iter().map(|go| joined(go)).collect(), heard: heard_before, ..first.say.clone() };
+        let (chunks, mut heard) = mpsc::unbounded_channel::<(usize, Vec<u8>)>();
+        let mut now = 0;
         let send = async {
-            while let Some(pcm) = heard.recv().await {
-                let inner = self.inner.lock().unwrap();
-                if !stop.load(Ordering::SeqCst) {
-                    let data = frame(KIND_TTS, &id, &pcm);
-                    inner.connections.iter().for_each(|c| c.out.push(Message::Binary(data.clone())));
+            while let Some((go, pcm)) = heard.recv().await {
+                let mut inner = self.inner.lock().unwrap();
+                if stop.load(Ordering::SeqCst) {
+                    continue;
                 }
+                while now < go {
+                    inner.end(&ids[now], &Ok(false));
+                    now += 1;
+                    inner.start(&goes[now], &stop);
+                }
+                inner.heard.add(Duration::from_secs_f64(pcm.len() as f64 / 2.0 / f64::from(rate)));
+                let data = frame(KIND_TTS, &ids[go][0], &pcm);
+                inner.connections.iter().for_each(|c| c.out.push(Message::Binary(data.clone())));
             }
         };
+        speech.speaks(&self.id);
         let (result, ()) = tokio::join!(speech.say(say, stop.clone(), chunks), send);
+        speech.speaks(&self.id);
         let mut inner = self.inner.lock().unwrap();
         inner.current = None;
-        let message = match result {
-            Ok(()) => json!({ "type": "tts_done", "id": id, "cancelled": stop.load(Ordering::SeqCst) }),
-            Err(error) => {
-                eprintln!("room {}: {error:#}", self.id);
-                json!({ "type": "tts_error", "id": id, "code": "synthesis_failed", "message": format!("{error:#}") })
-            }
-        };
-        inner.broadcast(&message, None);
+        inner.together.clear();
+        if let Err(error) = &result {
+            eprintln!("room {}: {error:#}", self.id);
+        }
+        let result = result.map(|()| stop.load(Ordering::SeqCst)).map_err(|error| format!("{error:#}"));
+        ids[now..].iter().for_each(|go| inner.end(go, &result));
     }
 
     fn enter(&self, connection: &Arc<Connection>, limits: &Limits) {
@@ -298,9 +505,7 @@ impl Room {
         inner.connections.push(connection.clone());
         let mut you = inner.member(&connection.pid);
         you["connectionId"] = connection.cid.clone().into();
-        let current = inner.current.as_ref().map(|(id, voice, language, _)| {
-            json!({ "id": id, "engine": ENGINE, "voice": voice_id(voice), "language": language, "sampleRate": SAMPLE_RATE })
-        });
+        let current = inner.current.as_ref().map(Current::start);
         connection.out.json(json!({
             "type": "welcome", "room": self.id, "you": you, "members": inner.members(), "tts": inner.settings(), "current": current,
             "micSampleRate": RATE,
@@ -367,6 +572,10 @@ pub async fn handle(State(app): State<Arc<App>>, Query(query): Query<HashMap<Str
         Ok(silence) => silence,
         Err(refusal) => return refusal,
     };
+    let turn = match asked_turn(&query) {
+        Ok(turn) => turn,
+        Err(refusal) => return refusal,
+    };
     if !app.speech.models.ready() {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, "not_ready", NOT_READY);
     }
@@ -384,9 +593,10 @@ pub async fn handle(State(app): State<Arc<App>>, Query(query): Query<HashMap<Str
         talking: AtomicBool::new(false),
     });
     let room_id = room_id.to_string();
+    let quiet = query.get("quiet").is_some_and(|quiet| quiet == "1");
     // Larger than any allowed frame, so a frame too large gets its answer; above that the socket closes with 1009.
     upgrade.max_message_size(4 * MAX_FRAME).max_frame_size(4 * MAX_FRAME).on_upgrade(move |socket| async move {
-        let _user = app.speech.connect();
+        let _user = app.speech.connect(quiet);
         let out = connection.out.clone();
         let mut messages = socket::run(socket, out.clone());
         let Some(room) = hub.join(&app.speech, &room_id, &connection) else {
@@ -397,11 +607,13 @@ pub async fn handle(State(app): State<Arc<App>>, Query(query): Query<HashMap<Str
         let mut session = Session {
             finals: Finals::new(app.speech.clone(), out.clone()),
             hub: hub.clone(), room: room.clone(), connection: connection.clone(), speech: app.speech.clone(), silence, mic: None,
+            endings: Endings::new(app.speech.clone(), turn),
         };
         let mut stall = tokio::time::interval(Duration::from_millis(200));
         loop {
             tokio::select! {
                 _ = stall.tick() => session.stall(),
+                answer = session.endings.answer() => session.answered(answer),
                 message = messages.next() => match message {
                     None => break,
                     Some(message) if match &message { Message::Text(t) => t.len(), Message::Binary(d) => d.len(), _ => 0 } > MAX_FRAME => {
@@ -413,7 +625,9 @@ pub async fn handle(State(app): State<Arc<App>>, Query(query): Query<HashMap<Str
                 }
             }
         }
-        hub.leave(&room, &connection);
+        if hub.leave(&room, &connection) {
+            app.speech.unwant(&room.id);
+        }
         let backlog = out.backlog();
         if backlog > 0 {
             eprintln!("room {}: {}/{} left with {backlog} bytes waiting", room.id, connection.pid, connection.cid);
@@ -444,6 +658,7 @@ struct Session {
     speech: Arc<Speech>,
     finals: Finals,
     silence: Option<f32>,
+    endings: Endings,
     mic: Option<Mic>,
 }
 
@@ -470,32 +685,36 @@ impl Session {
                     let speaking = mic.segmenter.speaking;
                     mic.segmenter.reset();
                     mic.utterance.store(0, Ordering::SeqCst);
-                    self.finals.forget();
+                    self.finals.reset();
                     if speaking {
                         self.ended();
                     }
                 }
             }
-            "vad" => match parse_silence(body.get("silence")) {
-                Ok(silence) => {
+            "vad" => match parse_silence(body.get("silence")).and_then(|silence| Ok((silence, parse_turn(&body)?))) {
+                Ok((silence, turn)) => {
                     self.silence = Some(silence);
+                    self.endings.set(turn);
                     if let Some(mic) = &mut self.mic {
-                        mic.segmenter.set_silence(silence);
+                        if self.endings.on { mic.segmenter.extend_silence(silence) } else { mic.segmenter.set_silence(silence) }
                     }
                     self.connection.out.json(json!({ "type": "vad", "silence": rounded(silence) }));
                 }
                 Err(message) => self.error("invalid_config", &message, None),
             },
-            "hear" => {
-                if let Err(message) = self.finals.hear(&body) {
-                    self.error("invalid_config", &message, None);
-                }
-            }
+            "hear" => match self.finals.hear(&body) {
+                Ok(words) => self.endings.words = words,
+                Err(message) => self.error("invalid_config", &message, None),
+            },
             kind @ ("config" | "speak" | "cancel") if !self.connection.owner => self.error("forbidden", &format!("{kind} is for the owner"), id),
             "config" => {
                 let mut inner = self.room.inner.lock().unwrap();
-                match inner.configure(&body) {
-                    Ok(message) => inner.broadcast(&message, None),
+                match inner.configure(&self.speech, &body) {
+                    Ok(message) => {
+                        inner.broadcast(&message, None);
+                        self.speech.want(&self.room.id, &inner.voice);
+                        self.speech.prepare(&inner.voice, inner.language);
+                    }
                     Err(message) => {
                         drop(inner);
                         self.error("invalid_config", &message, None);
@@ -545,9 +764,16 @@ impl Session {
         }
         let Some(mic) = &mut self.mic else { return };
         mic.last = Instant::now();
-        let events = mic.segmenter.accept(&samples(data));
+        let mut events = mic.segmenter.accept(&samples(data));
+        events.extend(self.endings.listen(&mut mic.segmenter, self.finals.said()));
         self.heard(events);
         self.interim();
+    }
+
+    /// The model says how sure it is that the speaker has finished.
+    fn answered(&mut self, answer: Answer) {
+        let event = self.mic.as_mut().and_then(|mic| self.endings.answered(answer, &mut mic.segmenter, self.finals.said()));
+        self.heard(event.into_iter().collect());
     }
 
     /// Makes this connection a publisher.
@@ -596,7 +822,7 @@ impl Session {
     fn stall(&mut self) {
         let Some(mic) = &mut self.mic else { return };
         let idle = mic.last.elapsed().as_secs_f32();
-        if mic.segmenter.stalled(idle) {
+        if self.endings.stalled(&mic.segmenter, idle) {
             eprintln!("room {}: {}/{} audio stalled {idle:.1} s mid-utterance; ending it", self.room.id, self.connection.pid, self.connection.cid);
             let events = mic.segmenter.flush();
             self.heard(events);
@@ -616,12 +842,15 @@ impl Session {
                 }
                 Event::Pause(samples) => self.finals.pause(samples),
                 Event::Resume => self.finals.forget(),
+                Event::Piece(samples) => self.finals.piece(samples),
                 Event::End(samples) => {
                     if let Some(mic) = &self.mic {
                         mic.utterance.store(0, Ordering::SeqCst);
                     }
                     self.ended();
-                    self.finals.end(samples);
+                    if let Some(mic) = &self.mic {
+                        self.finals.end(samples, self.endings.why(&mic.segmenter));
+                    }
                 }
             }
         }
@@ -653,10 +882,12 @@ impl Session {
         mic.interim = heard;
         mic.busy.store(true, Ordering::SeqCst);
         let (busy, current, mine) = (mic.busy.clone(), mic.utterance.clone(), mic.segmenter.utterances);
-        let (speech, out, heard) = (self.speech.clone(), self.connection.out.clone(), self.finals.heard());
+        let (speech, out, voice) = (self.speech.clone(), self.connection.out.clone(), mic.segmenter.sounds().voice);
+        let spoken = self.finals.spoken();
         tokio::spawn(async move {
             let started = Instant::now();
-            let text = speech.interim(audio, heard).await;
+            // A cough interrupts nobody.
+            let text = speech.interim(audio, spoken).await.map(|said| if speech.noise(&said, voice) { String::new() } else { said.text });
             busy.store(false, Ordering::SeqCst);
             match text {
                 Ok(text) if !text.is_empty() && current.load(Ordering::SeqCst) == mine => {
@@ -678,6 +909,206 @@ mod tests {
     fn frames_keep_the_samples_aligned() {
         assert_eq!(&frame(1, "ab", &[9, 9])[..], [1, 2, b'a', b'b', 9, 9]);
         assert_eq!(&frame(2, "abc", &[9, 9])[..], [2, 3, b'a', b'b', b'c', 0, 9, 9]);
+    }
+
+    use crate::natural::{Natural, Speed, Voices};
+    use crate::speech::Naturals;
+    use speech_engine::ModelFile;
+    use std::path::PathBuf;
+
+    /// Stands in for the model: tells what it is asked to say, and says 2.2 s at once; "forever" until it is stopped.
+    struct Teller(std::sync::mpsc::Sender<(String, bool)>);
+
+    impl Natural for Teller {
+        fn prepare(&mut self, _: &str, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn say(&mut self, _: &str, _: &str, pieces: &[&str], heard: Duration, stop: &AtomicBool, sink: &mut dyn FnMut(usize, &[f32])) -> anyhow::Result<()> {
+            let text = pieces.join("|");
+            self.0.send((text.clone(), heard.is_zero()))?;
+            (0..pieces.len()).for_each(|n| sink(n, &[0.1; 52_800]));
+            while text.contains("forever") && !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        }
+        fn learn(&mut self, _: &[f32], _: u32, _: &str) -> anyhow::Result<Vec<u8>> {
+            Ok(vec![])
+        }
+        fn forget(&mut self, _: &str) {}
+        fn measure(&mut self, _: &[u8]) -> anyhow::Result<Speed> {
+            Ok(Speed { factor: 0.4, first: 0.5, accepted: false })
+        }
+    }
+
+    /// A server's `Speech` with `Teller`, its folder, a voice of Qwen's, and what was asked of it.
+    fn teller(name: &str, factor: f64) -> (Arc<Speech>, PathBuf, String, std::sync::mpsc::Receiver<(String, bool)>) {
+        let dir = std::env::temp_dir().join(format!("pi-speech-room-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model"), "x").unwrap();
+        Speed { factor, first: 0.5, accepted: false }.write(&dir).unwrap();
+        let file: &'static ModelFile = Box::leak(Box::new(ModelFile { path: "model", url: "", size: 1, sha256: "00000000" }));
+        let models = Arc::new(crate::models::Models::of(dir.clone(), vec![file], &[]));
+        let voices = Voices::new(dir.join("voices"));
+        let voice = voices.add("Test", b"x").unwrap().id;
+        let (tell, told) = std::sync::mpsc::channel();
+        let load = Box::new(move |_: &Voices| Ok(Box::new(Teller(tell.clone())) as Box<dyn Natural>));
+        let none = Arc::new(crate::models::Models::of(dir.join("none"), vec![file], &[]));
+        (Speech::new(none.clone(), none.clone(), none, Naturals::with(models, voices, true, load)), dir, voice, told)
+    }
+
+    fn ask(room: &Room, sentences: &[&str]) {
+        let mut inner = room.inner.lock().unwrap();
+        for (n, text) in sentences.iter().enumerate() {
+            let id = format!("s{}-{n}", inner.recent.len());
+            assert!(inner.speak(&id, text, 32).unwrap());
+        }
+        drop(inner);
+        room.wake.notify_one();
+    }
+
+    #[tokio::test]
+    async fn qwen_says_what_waits_together_and_what_comes_meanwhile_next() {
+        let (speech, dir, voice, told) = teller("together", 0.4);
+        speech.begins.store(500, Ordering::SeqCst);
+        let room = Room::open("p2-test", speech.clone());
+        room.inner.lock().unwrap().configure(&speech, &json!({ "voice": voice, "language": "de" })).unwrap();
+        ask(&room, &["Eins.", "Zwei", "Drei.", "Vier.", "Fünf."]);
+        let blocking = tokio::task::spawn_blocking(move || {
+            let next = || {
+                let (text, trim) = told.recv_timeout(Duration::from_secs(5)).unwrap();
+                (text, trim, Instant::now())
+            };
+            let (text, trim, at) = next();
+            assert_eq!((text.as_str(), trim), ("Eins. Zwei. Drei.", true), "all that waits, three at most");
+            // 2.2 s are heard: the rest gathers until 2 s are left, then goes on without waiting for a third.
+            let (text, trim, then) = next();
+            assert_eq!((text.as_str(), trim), ("Vier. Fünf.", false));
+            assert!((100..1000).contains(&(then - at).as_millis()), "{:?}", then - at);
+        });
+        blocking.await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_long_answer_is_made_together_after_its_first_go() {
+        let (speech, dir, voice, told) = teller("long", 0.4);
+        let room = Room::open("p2-test", speech.clone());
+        room.inner.lock().unwrap().configure(&speech, &json!({ "voice": voice })).unwrap();
+        let sentences: Vec<String> = (1..=11).map(|n| format!("Satz {n}.")).collect();
+        ask(&room, &sentences.iter().map(String::as_str).collect::<Vec<_>>());
+        let next = tokio::task::spawn_blocking(move || {
+            let next = || told.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(next(), ("Satz 1. Satz 2. Satz 3.".into(), true), "the first alone");
+            let (rest, trim) = next();
+            assert_eq!((rest.as_str(), trim), ("Satz 4. Satz 5. Satz 6.|Satz 7. Satz 8. Satz 9.", false), "the last two may still grow");
+            assert_eq!(next().0, "Satz 10. Satz 11.");
+        });
+        next.await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn two_rooms_take_turns() {
+        let (speech, dir, voice, told) = teller("two", 0.4);
+        let rooms = ["p2-one", "p2-two"].map(|id| {
+            let room = Room::open(id, speech.clone());
+            let mut inner = room.inner.lock().unwrap();
+            inner.configure(&speech, &json!({ "voice": voice })).unwrap();
+            speech.want(id, &inner.voice);
+            drop(inner);
+            speech.speaks(id);
+            room
+        });
+        let long = |name: &str| format!("{name} is a sentence long enough for a turn alone.");
+        ask(&rooms[0], &["A one.", "A two.", &long("A three")]);
+        ask(&rooms[1], &["B one.", &long("B two"), "B three."]);
+        let all = tokio::task::spawn_blocking(move || (0..5).map(|_| told.recv_timeout(Duration::from_secs(5)).unwrap().0).collect::<Vec<_>>());
+        let all = all.await.unwrap();
+        let place = |text: &str| all.iter().position(|one| one.starts_with(text)).unwrap_or_else(|| panic!("{text} alone in {all:?}"));
+        for (before, after) in [("A one.", "B two"), ("B one.", "A two. A three"), ("A two.", "B three."), ("B two", "B three.")] {
+            assert!(place(before) < place(after), "{all:?}");
+        }
+        speech.unwant("p2-two");
+        assert!(!speech.shared("p2-one") && speech.shared("p2-other"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cancel_ends_natural_speech_and_all_said_with_it() {
+        let (speech, dir, voice, told) = teller("cancel", 0.4);
+        let room = Room::open("p2-test", speech.clone());
+        room.inner.lock().unwrap().configure(&speech, &json!({ "voice": voice })).unwrap();
+        ask(&room, &["This goes on forever.", "With this.", "And this.", "This waits."]);
+        while told.try_recv().is_err() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        room.inner.lock().unwrap().cancel(None);
+        let started = Instant::now();
+        while room.inner.lock().unwrap().current.is_some() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(started.elapsed() < Duration::from_millis(160), "{:?}", started.elapsed());
+        let left = room.inner.lock().unwrap().pending.len();
+        assert_eq!((left, told.try_recv().is_err()), (0, true));
+        ask(&room, &["Next."]);
+        let (text, trim) = tokio::task::spawn_blocking(move || told.recv_timeout(Duration::from_secs(5)).unwrap()).await.unwrap();
+        assert_eq!((text.as_str(), trim), ("Next.", true), "at once, as nothing is heard any more");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_machine_too_slow_says_so() {
+        let (speech, dir, voice, _told) = teller("slow", 1.4);
+        assert_eq!(speech.naturals.report()["state"], "slow");
+        let say = Say { texts: vec!["Hi.".into()], voice: Voice::Natural(voice.into()), speed: None, language: "en", heard: Duration::ZERO };
+        let error = speech.say(say, Arc::default(), mpsc::unbounded_channel().0).await.unwrap_err();
+        assert_eq!(error.to_string(), "this machine is too slow for Qwen");
+        // Somebody wants them all the same, and that stays.
+        assert!(speech.naturals.accept().unwrap() && speech.naturals.trouble().is_none());
+        assert!(Speed::read(&dir).unwrap().enough());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_voice_brings_a_language_it_speaks() {
+        let (speech, dir, voice, _told) = teller("language", 0.4);
+        let room = Room::open("p2-test", speech.clone());
+        let configure = |body: Value| room.inner.lock().unwrap().configure(&speech, &body);
+        assert_eq!(configure(json!({ "language": "sv" })).unwrap()["language"], "sv");
+        let now = configure(json!({ "voice": voice })).unwrap();
+        assert_eq!((&now["engine"], &now["language"]), (&json!("qwen"), &json!("en")));
+        assert_eq!(configure(json!({ "language": "sv" })).unwrap_err(), "unknown language sv for engine qwen");
+        assert_eq!(configure(json!({ "engine": "supertonic", "voice": voice })).unwrap_err(), "voice does not belong to engine");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn qwen_changes_the_language_only_for_an_answer_surely_in_another() {
+        let (speech, dir, voice, _told) = teller("languages", 0.4);
+        let room = Room::open("p2-test", speech.clone());
+        let mut inner = room.inner.lock().unwrap();
+        let ask = |inner: &mut Inner, id: &str, text: &str| {
+            assert!(inner.speak(id, text, 32).unwrap());
+            inner.pending.back().unwrap().say.language
+        };
+        const LONG: &str = "I will look at the file and tell you what is wrong with it.";
+        for (voice, set, short, long) in [
+            ("qwen-pipi-de", "en", "de", "en"),
+            ("qwen-pipi-en", "de", "en", "en"),
+            ("qwen-pipi-de", "fr", "fr", "en"),
+            (voice.as_str(), "de", "de", "en"),
+            ("supertonic-F1", "de", "de", "de"),
+        ] {
+            inner.configure(&speech, &json!({ "voice": voice, "language": set })).unwrap();
+            assert_eq!(ask(&mut inner, &format!("{voice}{set}a-0"), "Hello, the tests are green."), short, "{voice}: too short to say");
+            assert_eq!(ask(&mut inner, &format!("{voice}{set}a-1"), LONG), long);
+            assert_eq!(ask(&mut inner, &format!("{voice}{set}a-2"), "Done."), long, "to its end");
+            assert_eq!(ask(&mut inner, &format!("{voice}{set}b-0"), "Okay."), short, "another answer");
+        }
+        drop(inner);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

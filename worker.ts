@@ -27,6 +27,7 @@ import {
 	switchesTools,
 } from "@earendil-works/pi-roam/v1/worker/harness";
 import {
+	Ends,
 	OwnProgress,
 	SPEECH_SWITCHES,
 	SpeechId,
@@ -43,6 +44,7 @@ export const VOICE_PROMPT = [
 	"charitably), and your text replies are read aloud sentence by sentence. Reply in short, plain spoken sentences: no",
 	"Markdown, headings, lists, tables, code blocks, URLs or long file paths; say what matters and offer details on",
 	"request.",
+	"When they pause, what they say may reach you as two or three messages in a row: read those as one.",
 	"When you are about to use tools, first say in one short sentence what you are about to do: the person cannot see",
 	"your screen, and silence while you work is confusing. A direct answer needs no announcement.",
 	"Stay responsive: when the person talks over you, your run is stopped. Hand anything that takes more than a few",
@@ -95,7 +97,7 @@ export const voiceExtension = defineExtension({
 });
 
 /** Where the speech service's id comes from, as the tools' descriptions say it. */
-const SPEECH_FROM = `\`speech\` from ${agentTool(Workspace.name, "things")}({ kind: "badlogic__voice__speech" }) (it lives in Global)`;
+const SPEECH_FROM = `\`speech\` from ${agentTool(Workspace.name, "things")}({ kind: "badlogic__voice__speech" }) (Global's: one of another place only chooses what speaks there, and refuses the rest)`;
 
 /** The tools' namespace: the speech service kind's agent form, with its one line in every request. */
 export const SPEECH = {
@@ -119,9 +121,16 @@ const OWN_TOOLS = {
 function readTool() {
 	return defineTool({
 		name: agentTool(SpeechKind.name, "read"),
-		description: `Reads where voice mode's speech server, pi-speech, runs (${SPEECH_FROM}): on the Pi's machine (\`own\`; \`asked\`: somebody set it up, only then it runs; \`progress\`: what it is doing), or on another one: its address and whether its token is set. Answers \`{ own, asked, progress, url, tokenSet }\`.`,
+		description: `Reads where voice mode's speech server, pi-speech, runs (${SPEECH_FROM}): on the Pi's machine (\`own\`; \`asked\`: somebody set it up, only then it runs; \`progress\`: what it is doing), or on another one: its address and whether its token is set. And what ends an utterance (\`ends\`): \`pause\`, a fixed pause, or \`smart\`, that it sounds finished. Answers \`{ own, asked, progress, url, tokenSet, ends }\`.`,
 		parameters: obj({ speech: SpeechId }),
-		structuredOutputSchema: obj({ own: bool(), asked: bool(), progress: OwnProgress, url: str(), tokenSet: bool() }),
+		structuredOutputSchema: obj({
+			own: bool(),
+			asked: bool(),
+			progress: OwnProgress,
+			url: str(),
+			tokenSet: bool(),
+			ends: Ends,
+		}),
 		execute: async ({ speech }, _api, context) =>
 			answered(
 				await chord(async (ctx) => {
@@ -132,14 +141,16 @@ function readTool() {
 						await ref.ownProgress.watch(ctx),
 						await ref.url.watch(ctx),
 						await ref.tokenSet.watch(ctx),
+						await ref.ends.watch(ctx),
 					] as const;
-					const [own, asked, progress, url, tokenSet] = watched;
+					const [own, asked, progress, url, tokenSet, ends] = watched;
 					const answer = {
 						own: own.value,
 						asked: asked.value,
 						progress: progress.value,
 						url: url.value,
 						tokenSet: tokenSet.value,
+						ends: ends.value,
 					};
 					await Promise.all(watched.map((one) => one.stop()));
 					return answer;
@@ -152,15 +163,16 @@ function readTool() {
 function configureTool() {
 	return defineTool({
 		name: agentTool(SpeechKind.name, "configure"),
-		description: `Sets where voice mode's speech server runs (${SPEECH_FROM}): \`own: true\` on the Pi's own machine (it starts, once a person has accepted the voices' licence and the download of 1.1 GB: by tapping the microphone in a session, or in these Settings; you can't accept it for them), \`own: false\` on another one, where someone runs pi-speech, with \`url\` its address, as https://voice.example.com. Needs Manage (Admin of Global). Answers \`{}\`.`,
-		parameters: obj({ speech: SpeechId, own: opt(bool()), url: opt(SpeechUrl) }),
+		description: `Sets where voice mode's speech server runs (${SPEECH_FROM}): \`own: true\` on the Pi's own machine (it starts, once a person has accepted the voices' licence and the download of 1.1 GB: by tapping the microphone in a session, or in these Settings; you can't accept it for them), \`own: false\` on another one, where someone runs pi-speech, with \`url\` its address, as https://voice.example.com. \`ends\`: what ends an utterance for the whole Pi, \`pause\` (each person's fixed pause) or \`smart\` (that it sounds finished). Needs Manage (Admin of Global). Answers \`{}\`.`,
+		parameters: obj({ speech: SpeechId, own: opt(bool()), url: opt(SpeechUrl), ends: opt(Ends) }),
 		structuredOutputSchema: obj({}),
-		execute: async ({ speech, own, url }, _api, context) =>
+		execute: async ({ speech, own, url, ends }, _api, context) =>
 			answered(
 				await chord(async (ctx) => {
 					const ref = await getThingWith(SpeechKind, speech, "manage", ctx);
 					if (url !== undefined) await ref.setUrl({ url }, ctx);
 					if (own !== undefined) await ref.setOwn({ own }, ctx);
+					if (ends !== undefined) await ref.setEnds({ ends }, ctx);
 					return {};
 				}, context),
 			),

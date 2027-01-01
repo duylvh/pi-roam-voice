@@ -1,6 +1,6 @@
 {
 	"name": "badlogic-voice",
-	"version": "0.2.1-tinyasr.1",
+	"version": "0.4.0-tinyasr.1",
 	"description": "Talk to a session's agent by voice: a microphone button in every session's composer streams your speech to a speech service, each finished utterance is sent as your message, and the agent's answers are read aloud sentence by sentence. Talking over an answer stops it; saying \"stop\" also stops the agent.",
 	"keywords": [
 		"pi-roam-plugin"
@@ -9,7 +9,8 @@
 	"repository": "github:duylvh/pi-roam-voice",
 	"type": "module",
 	"exports": {
-		"./contract": "./contract.ts"
+		"./contract": "./contract.ts",
+		"./contract.server": "./contract.server.ts"
 	},
 	"files": [
 		"*.ts",

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/engine", "crates/server"]
+members = ["crates/engine", "crates/qwen", "crates/server"]
 exclude = ["crates/tinyasr"]
 resolver = "2"
 

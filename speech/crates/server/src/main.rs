@@ -1,8 +1,13 @@
 //! Pi Roam's speech server. `pi-speech --help` says how to run it, README.md what it serves.
 
 mod api;
+mod cues;
+mod endings;
 mod listen;
 mod models;
+mod natural;
+mod power;
+mod premade;
 mod rooms;
 mod segmenter;
 #[cfg(test)]
@@ -13,6 +18,7 @@ mod socket;
 mod speech;
 mod stream;
 mod text;
+mod turns;
 mod vad;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -24,7 +30,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 const HELP: &str = "\
-pi-speech: speech to text (Parakeet) and text to speech (Supertonic) on this machine
+pi-speech: speech to text (Parakeet) and text to speech (Supertonic, and Qwen3-TTS on fast PCs) on this machine
 
   pi-speech serve --data <folder>    serve; the models live in <folder>
       --download                     download missing models at once (else on POST /models/download)
@@ -35,7 +41,8 @@ pi-speech: speech to text (Parakeet) and text to speech (Supertonic) on this mac
   pi-speech --version
 
 Environment: VOICE_TOKEN (required to serve: the bearer token), HOST (127.0.0.1), PORT (8000; 0: a free one),
-VOICE_IDLE_S (600: unload the models after that long without a connection or request), and those in README.md.
+VOICE_IDLE_S (600: unload the models after that long without a connection or request), VOICE_FOLDER (<data>/voices: where
+voices made of recordings are kept), and those in README.md.
 Once it listens it prints one line, {\"listening\": <port>}.";
 
 fn main() {
@@ -65,7 +72,11 @@ fn run() -> Result<()> {
     let models = || -> Result<Arc<models::Models>> { Ok(Arc::new(models::Models::new(data.context("--data <folder> is missing")?))) };
     match command.as_str() {
         "serve" => serve(models()?, download, parent),
-        "download" => fetch(&models()?),
+        "download" => {
+            let models = models()?;
+            fetch(&models)?;
+            fetch(&Arc::new(models::Models::ends(models.dir.clone())))
+        }
         "check" => check(models()?.as_ref()),
         "say" => say(models()?.as_ref(), &words.join(" "), &voice, &language, &out),
         "--version" | "-V" => {
@@ -93,13 +104,23 @@ fn serve(models: Arc<models::Models>, download: bool, parent: bool) -> Result<()
             std::process::exit(0);
         });
     }
-    if download {
-        models.download();
-    }
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?.block_on(async {
         let listener = tokio::net::TcpListener::bind(SocketAddr::new(host, port)).await.context("listening")?;
         let port = listener.local_addr()?.port();
-        let speech = speech::Speech::new(models);
+        let voices = std::env::var_os("VOICE_FOLDER").map_or_else(|| models.dir.join("voices"), PathBuf::from);
+        let part = |folder: &str| Arc::new(models::Models::part(models.dir.clone(), folder));
+        let (parakeet, supertonic) = (part(models::PARAKEET), part(models::SUPERTONIC));
+        let ends = Arc::new(models::Models::ends(models.dir.clone()));
+        if download {
+            parakeet.download();
+            supertonic.download();
+        }
+        // Comes with the recognizer; where that was there before, now.
+        if download || parakeet.ready() {
+            ends.download();
+        }
+        let naturals = Arc::new(models::Models::alone(models.dir.join("qwen3-tts"), natural::files()));
+        let speech = speech::Speech::new(parakeet, supertonic, ends, speech::Naturals::new(naturals, voices));
         tokio::spawn(speech.clone().watch());
         let app = Arc::new(api::App { token, speech, hub: rooms::Hub::new() });
         println!("{}", serde_json::json!({ "listening": port }));
@@ -150,7 +171,7 @@ fn check(models: &models::Models) -> Result<()> {
             speaking = speaking.min(clock.elapsed().as_millis());
             ensure!(!audio.is_empty(), "it said nothing");
             length = audio.len();
-            let mono = heard_rate(&audio);
+            let mono = api::resampled(&audio, speech_engine::SAMPLE_RATE, segmenter::RATE as u32);
             let clock = Instant::now();
             let text = stt.transcribe(&mono, &false.into())?.context("no text")?;
             hearing = hearing.min(clock.elapsed().as_millis());
@@ -196,7 +217,7 @@ fn say(models: &models::Models, text: &str, voice: &str, language: &str, out: &s
     for (index, sentence) in text::sentences(text).iter().enumerate() {
         pcm.extend(speech::pcm16(&speech(&*tts, sentence, voice, language, 1)?, if index == 0 { 0 } else { speech::gap() }));
     }
-    std::fs::write(out, api::wav(&pcm)).with_context(|| format!("writing {}", out.display()))?;
+    std::fs::write(out, api::wav(&pcm, speech_engine::SAMPLE_RATE)).with_context(|| format!("writing {}", out.display()))?;
     println!("{}: {:.1} s", out.display(), pcm.len() as f32 / 2.0 / speech_engine::SAMPLE_RATE as f32);
     Ok(())
 }
@@ -206,17 +227,6 @@ fn speech(tts: &dyn speech_engine::Tts, text: &str, voice: &str, language: &str,
     let sentence = speech_engine::Sentence { text, voice, speed: speech::DEFAULT_SPEED, language, seed: Some(seed) };
     tts.say(&sentence, &false.into(), &mut |chunk| audio.extend_from_slice(chunk))?;
     Ok(audio)
-}
-
-/// Speech at the recognizer's rate: each sample the mean of those it stands for.
-fn heard_rate(audio: &[f32]) -> Vec<f32> {
-    let step = speech_engine::SAMPLE_RATE as f64 / segmenter::RATE as f64;
-    (0..(audio.len() as f64 / step) as usize)
-        .map(|n| {
-            let part = &audio[(n as f64 * step) as usize..(((n + 1) as f64 * step) as usize).min(audio.len())];
-            part.iter().sum::<f32>() / part.len() as f32
-        })
-        .collect()
 }
 
 #[cfg(test)]

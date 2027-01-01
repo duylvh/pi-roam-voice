@@ -22,6 +22,15 @@ export const MARGIN = 3.5;
 export const MIN_LEVEL = 0.003;
 /** The highest level ever required: pibot's fixed one. */
 export const MAX_LEVEL = 0.018;
+/**
+ * While the agent's speech has only just begun, the browser's echo canceller has not learned the room yet and the
+ * check against the playback has little to go by. For so long a frame must also reach this share of what plays (-10 dB,
+ * a loud echo): a voice close to the microphone does, the echo does not.
+ */
+const START_S = 1;
+const START_SHARE = 0.32;
+/** How far back the playback is searched for what the microphone hears: a tablet's speaker may lag by half a second. */
+const MAX_DELAY_MS = 800;
 /** How fast the floor follows a quieter frame, and a louder one (time constants, seconds). */
 const FLOOR_FALL_S = 0.3;
 const FLOOR_RISE_S = 8;
@@ -76,6 +85,9 @@ export class BargeInDetector {
 	readonly #micBufferRing: Int16Array;
 	readonly #residualThreshold: number;
 	readonly #triggerFrames: number;
+	/** How long the agent's speech has been sounding (seconds), and how loud it was in its latest pieces. */
+	#sounding = 0;
+	#played: { end: number; rms: number }[] = [];
 	/** The microphone's noise floor (frame RMS); undefined before the first frame. */
 	#floor: number | undefined;
 	/** The levels since the last `takeLevels`, while the agent's speech played and while it did not. */
@@ -130,12 +142,26 @@ export class BargeInDetector {
 			this.#playbackReferenceRing = new Float32Array(sampleRate * 8);
 			this.#playbackReferenceWrite = 0;
 			this.#playbackReferenceSamples = 0;
+			this.#played = [];
 		}
+		let energy = 0;
 		for (const sample of samples) {
+			energy += sample * sample;
 			this.#playbackReferenceRing[this.#playbackReferenceWrite] = sample;
 			this.#playbackReferenceWrite = (this.#playbackReferenceWrite + 1) % this.#playbackReferenceRing.length;
 			this.#playbackReferenceSamples += 1;
 		}
+		this.#played.push({ end: this.#playbackReferenceSamples, rms: Math.sqrt(energy / Math.max(1, samples.length)) });
+		const since = this.#playbackReferenceSamples - (MAX_DELAY_MS / 1000) * sampleRate;
+		while ((this.#played[0]?.end ?? Number.POSITIVE_INFINITY) < since) this.#played.shift();
+	}
+
+	/** What a frame must reach at the start of the agent's speech; nothing later. */
+	#startLevel(playing: boolean, seconds: number): number {
+		const loudest = Math.max(0, ...this.#played.map(({ rms }) => rms));
+		if (!playing) this.#sounding = 0;
+		else if (this.#sounding > 0 || loudest > MIN_LEVEL) this.#sounding += seconds;
+		return this.#sounding > 0 && this.#sounding <= START_S ? loudest * START_SHARE : 0;
 	}
 
 	observeMic(
@@ -148,7 +174,7 @@ export class BargeInDetector {
 		this.#appendMicBuffer(pcm);
 		const rms = this.#micRms(input);
 		// The level against the floor before this frame: a frame of speech does not raise its own bar.
-		const level = speechLevel(this.#floor ?? rms);
+		const level = Math.max(speechLevel(this.#floor ?? rms), this.#startLevel(ttsSpeaking, input.length / sampleRate));
 		this.#follow(rms, input.length / sampleRate);
 		const buffering = this.#shouldBufferForBargeIn(phase) && !this.#streaming;
 		const ratio = !buffering
@@ -232,7 +258,7 @@ export class BargeInDetector {
 		if (micEnergy < 1e-7) return 0;
 		let bestCorrelation = 0;
 		let bestRatio = 1;
-		for (let delayMs = 20; delayMs <= 420; delayMs += 10) {
+		for (let delayMs = 20; delayMs <= MAX_DELAY_MS; delayMs += 10) {
 			const delaySamples = Math.round((delayMs / 1000) * sampleRate);
 			const start = this.#playbackReferenceSamples - delaySamples - input.length;
 			let referenceEnergy = 0;

@@ -61,10 +61,13 @@ function keeper(name: string, server: string | Download | null = file) {
 	own = new OwnProcess({
 		file: server ?? undefined,
 		folder: at,
+		voices: join(folder, `${name}-voices`),
+		onParts: () => {},
 		onProgress: (progress) => said.push(progress),
 		log: (line) => lines.push(line),
 		firstRetryMs: 50,
 	});
+	own.choose(["parakeet", "supertonic"]);
 	return { own, at, said, lines, phase: () => said.at(-1)?.phase };
 }
 

@@ -333,8 +333,8 @@ const tests = {
 		assert.equal((await owner.until("error")).code, "invalid_config");
 		// Said once to everyone; a repeat is a duplicate.
 		owner.send({ type: "speak", id: "u1", text: "Hello everyone. This is said once." });
-		tab.send({ type: "speak", id: "u1", text: "Hello everyone. This is said once." });
 		assert.equal((await owner.pick("speak_ack")).duplicate, false);
+		tab.send({ type: "speak", id: "u1", text: "Hello everyone. This is said once." });
 		assert.equal((await tab.pick("speak_ack")).duplicate, true);
 		const heard = await Promise.all(
 			[owner, tab, guest].map(async (client) => {
@@ -478,6 +478,41 @@ tests.stalled = async () => {
 	stuck.destroy();
 	await owner.close();
 };
+/** Qwen, where the machine can: downloaded, then both of its own voices heard by the recognizer. `QWEN=1`. */
+if (process.env.QWEN)
+	tests.qwen = async () => {
+		const ask = async (path, options) => (await fetch(url + path, { headers, ...options })).json();
+		await ask("/models/download", { method: "POST", body: JSON.stringify({ parts: ["qwen"] }) });
+		let qwen;
+		do {
+			await sleep(1000);
+			qwen = (await ask("/models")).parts.qwen;
+		} while (qwen.state === "downloading" || qwen.state === "checking");
+		console.log(`     ${JSON.stringify(qwen)}`);
+		if (qwen.state === "slow") await ask("/models/qwen/accept", { method: "POST" });
+		else assert.equal(qwen.state, "ready", qwen.error);
+		for (const [language, text] of [
+			["en", "Good morning. The build is green, and all the tests have passed."],
+			["de", "Guten Morgen. Der Test ist fertig, und alles hat funktioniert."],
+		]) {
+			const { status, data } = await speak({ text, voice: `qwen-pipi-${language}`, language });
+			assert.equal(status, 200);
+			// The recognizer takes no less than 5 s: a pause after it.
+			const wav = new Uint8Array(44 + Math.max(data.length - 44, 6 * 48_000));
+			wav.set(data);
+			new DataView(wav.buffer).setUint32(40, wav.length - 44, true);
+			const heard = (await ask("/transcribe", { method: "POST", body: wav })).text;
+			console.log(`     ${language}: ${JSON.stringify(heard)}`);
+			const spoken = (all) =>
+				all
+					.toLowerCase()
+					.replace(/[^a-zäöüß ]/g, "")
+					.split(" ");
+			const said = spoken(heard);
+			const missed = spoken(text).filter((word) => !said.includes(word));
+			assert.ok(missed.length <= 2, `not heard: ${missed}`);
+		}
+	};
 let failed = 0;
 for (const [name, test] of Object.entries(tests)) {
 	const start = performance.now();

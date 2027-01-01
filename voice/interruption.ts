@@ -7,7 +7,8 @@
 //   the candidate is dropped (`dropStream`) and the microphone goes back to being buffered.
 // - Words decide: the first interim (or final) transcript with a real word (not empty, not a filler such as "um", not
 //   the agent's own words picked up from the speaker: mostly its words, heard while it spoke or within ECHO_TAIL_MS after,
-//   or in an utterance that overlapped its speech) interrupts at once: the agent's speech is cut and its run is
+//   or in an utterance that overlapped its speech; one or two words only when they were playing at that very moment)
+//   interrupts at once: the agent's speech is cut and its run is
 //   stopped, as the Stop button would (in chat mode only when the words are for the agent, or a stop command; there
 //   people talking with each other cut the agent's speech, never its work). This holds while the agent only works
 //   too: the speaker no longer waits for the end of the utterance.
@@ -16,7 +17,7 @@
 //   decode takes a moment; the service also splits speech at 30 s). So the state is kept per utterance, in order: a
 //   final belongs to the oldest open one, interim transcripts to the newest. A final whose next utterance has already
 //   started is held and sent joined with it: one dictation is one message, never stopping the run of its own first
-//   half.
+//   half. So is one in the middle of something, for a while (UNFINISHED_MS).
 //
 // A service without interim transcripts interrupts at the final (after the utterance), by the same rule.
 import { isStopCommand } from "./speech-text.ts";
@@ -37,6 +38,8 @@ export type InterruptionState = {
 	agentName: string | undefined;
 	/** What the agent said lately (its latest answers' text), to tell an echo from the speaker's words. */
 	said: () => readonly string[];
+	/** The sentences this browser played lately, and when: for echoes too short to tell by their words alone. */
+	sounded?: () => readonly Sounded[];
 };
 
 export type InterruptionDeps = {
@@ -47,9 +50,17 @@ export type InterruptionDeps = {
 	stopRun: () => void;
 	/** Ends the candidate's stream: back to buffering, the room's VAD reset. */
 	dropStream: () => void;
+	/** What was held for more to come, and nothing came: it is a message now. */
+	release: (held: { text: string; stopped: boolean }) => void;
 	log: (message: string) => void;
 	now?: () => number;
 };
+
+/**
+ * After a piece in the middle of something (it sounds so, or ends as "But" and "Und dann" do: the room says it) so much silence
+ * since its last word sends it alone; what follows sooner goes with it.
+ */
+export const UNFINISHED_MS = 10_000;
 
 /** How long a barge-in candidate may stream before the room reports speech; past it, it was noise. */
 export const CANDIDATE_START_MS = 1500;
@@ -118,8 +129,60 @@ export function isEcho(text: string, said: readonly string[]): boolean {
 	return matched.size >= Math.ceil(words.length * ECHO_SHARE);
 }
 
+/** A sentence played: from when until when (undefined: it goes on, or its end is not known yet). */
+export type Sounded = { readonly text: string; readonly from: number; readonly to: number | undefined };
+
+/** How fast speech is taken to go while a sentence's end is not known. */
+const CHARS_PER_SECOND = 14;
+/**
+ * How far a word may lie from where it is reckoned to be and still be the one heard: the way through the speaker, the
+ * room and the recognizer (some 0.3 to 0.8 s), and the words of a sentence are not equally long.
+ */
+const EARLY_MS = 1800;
+const LATE_MS = 700;
+
+/** Whether two words sound the same to a recognizer: the same but for a letter in every four. */
+function alike(a: string, b: string): boolean {
+	if (a === b) return true;
+	const most = Math.floor(Math.max(a.length, b.length) / 4);
+	if (most === 0 || Math.abs(a.length - b.length) > most) return false;
+	let row = Array.from({ length: b.length + 1 }, (_, index) => index);
+	for (let i = 1; i <= a.length; i++) {
+		const next = [i];
+		for (let j = 1; j <= b.length; j++)
+			next.push(
+				Math.min((row[j] ?? 0) + 1, (next[j - 1] ?? 0) + 1, (row[j - 1] ?? 0) + (a[i - 1] === b[j - 1] ? 0 : 1)),
+			);
+		row = next;
+	}
+	return (row[b.length] ?? 0) <= most;
+}
+
+/**
+ * Whether a text of one or two words, heard from `since` to `now`, is what was playing just then: the same words in a
+ * row ("Sure." of "Sure, here I am."). The same words at another moment are the speaker's, and so is anything with a
+ * word more ("okay, stop"), and "stop" always.
+ */
+export function isShortEcho(text: string, sounded: readonly Sounded[], since: number, now: number): boolean {
+	const heard = wordsOf(text).map(stem);
+	if (heard.length === 0 || heard.length > 2 || isStopCommand(text)) return false;
+	const played: { word: string; at: number }[] = [];
+	for (const { text: sentence, from, to } of sounded) {
+		const length = (to ?? from + (sentence.length / CHARS_PER_SECOND) * 1000) - from;
+		for (const match of sentence.toLowerCase().matchAll(/[\p{L}\p{N}][\p{L}\p{N}'’-]*/gu))
+			if (!FILLERS.has(match[0]))
+				played.push({ word: stem(match[0]), at: from + (match.index / Math.max(1, sentence.length)) * length });
+	}
+	return played.some(
+		({ at }, start) =>
+			at >= since - EARLY_MS &&
+			at <= now + LATE_MS &&
+			heard.every((word, index) => alike(word, played[start + index]?.word ?? "")),
+	);
+}
+
 /** One utterance the room reported (`speech_start`) and has not finished (`final`): what it did already, once each. */
-type Utterance = { candidate: boolean; cut: boolean; stopped: boolean; overlapped: boolean };
+type Utterance = { at: number; candidate: boolean; cut: boolean; stopped: boolean; overlapped: boolean };
 
 export class Interruption {
 	readonly #deps: InterruptionDeps;
@@ -130,6 +193,9 @@ export class Interruption {
 	/** Finals held for the utterance that followed them without a pause (with whether they stopped the run). */
 	readonly #held: string[] = [];
 	#heldStopped = false;
+	#heldTimer: ReturnType<typeof setTimeout> | undefined;
+	/** Until when what is held waits for more. */
+	#heldUntil: number | undefined;
 
 	constructor(deps: InterruptionDeps) {
 		this.#deps = deps;
@@ -150,7 +216,10 @@ export class Interruption {
 	/** The room heard speech start: a new utterance (the candidate's, if one waits). */
 	speechStart(): void {
 		const state = this.#deps.state();
+		// The rest of what is held: it goes with this one's final.
+		clearTimeout(this.#heldTimer);
 		this.#utterances.push({
+			at: this.#now(),
 			candidate: this.#candidate !== undefined,
 			cut: false,
 			stopped: false,
@@ -180,10 +249,17 @@ export class Interruption {
 	/**
 	 * The oldest open utterance's final transcript. `text`: what to send now, if anything (words, not the agent's own
 	 * heard back; with the finals held for it); `stopped`: whether those utterances stopped the run. It interrupts first
-	 * if its interim transcripts did not. Held when the next utterance already started.
+	 * if its interim transcripts did not. Held when the next utterance already started, and up to UNFINISHED_MS when more
+	 * must come (`unfinished`; `silence`: the seconds since its last word).
 	 */
-	final(text: string): { text: string | undefined; stopped: boolean } {
-		const utterance = this.#utterances.shift() ?? { candidate: false, cut: false, stopped: false, overlapped: false };
+	final(text: string, unfinished = false, silence = 0): { text: string | undefined; stopped: boolean } {
+		const utterance = this.#utterances.shift() ?? {
+			at: this.#now(),
+			candidate: false,
+			cut: false,
+			stopped: false,
+			overlapped: false,
+		};
 		const words = meaningful(text) && (utterance.cut || utterance.stopped || !this.#echo(text, utterance));
 		if (words) this.#consider(text, utterance);
 		else if (utterance.candidate) this.#drop(text.trim() ? "no words, or the agent's own" : "nothing recognized");
@@ -195,6 +271,26 @@ export class Interruption {
 		// Still talking: what was said goes with what follows.
 		if (this.#utterances.length > 0) {
 			if (words) this.#deps.log("final held: the next utterance already started");
+			return { text: undefined, stopped: false };
+		}
+		if (words) {
+			this.#heldUntil = unfinished ? this.#now() + UNFINISHED_MS - silence * 1000 : undefined;
+			// "Stop" after a piece broken off is no part of it: he gave that up.
+			if (isStopCommand(text)) {
+				if (this.#held.length > 1) this.#deps.log("what was held is dropped: stop");
+				this.#held.splice(0, this.#held.length - 1);
+				this.#heldUntil = undefined;
+			}
+		}
+		// A noise in between ends no waiting.
+		const left = (this.#heldUntil ?? 0) - this.#now();
+		if (this.#held.length > 0 && left > 0) {
+			this.#deps.log(`final held for ${(left / 1000).toFixed(1)} s: more must come`);
+			clearTimeout(this.#heldTimer);
+			this.#heldTimer = setTimeout(() => {
+				const { text: alone, stopped } = this.#release();
+				if (alone !== undefined) this.#deps.release({ text: alone, stopped });
+			}, left);
 			return { text: undefined, stopped: false };
 		}
 		return this.#release();
@@ -211,6 +307,8 @@ export class Interruption {
 	}
 
 	#release(): { text: string | undefined; stopped: boolean } {
+		clearTimeout(this.#heldTimer);
+		this.#heldUntil = undefined;
 		const text = this.#held.length > 0 ? this.#held.splice(0).join(" ") : undefined;
 		const stopped = this.#heldStopped;
 		this.#heldStopped = false;
@@ -240,7 +338,8 @@ export class Interruption {
 	#echo(text: string, utterance: Utterance): boolean {
 		const state = this.#deps.state();
 		const near = state.speaking || state.echoing === true || utterance.candidate || utterance.overlapped;
-		return near && isEcho(text, state.said());
+		if (near && isEcho(text, state.said())) return true;
+		return isShortEcho(text, state.sounded?.() ?? [], utterance.at, this.#now());
 	}
 
 	#drop(reason: string): void {

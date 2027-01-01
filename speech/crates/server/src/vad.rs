@@ -6,10 +6,6 @@
 
 pub const RATE: usize = 16_000;
 pub const WINDOW: usize = 512;
-/// Beyond this much speech without a pause, a short one ends the utterance.
-const LONG: usize = 30 * RATE;
-const LONG_SILENCE: f32 = 0.1;
-const LONG_THRESHOLD: f32 = 0.9;
 
 /// Samples before the window that the network sees again.
 const CONTEXT: usize = 64;
@@ -149,6 +145,8 @@ pub struct Detector {
     speech_from: usize,
     silent_from: usize,
     triggered: bool,
+    /// How likely the last window held speech.
+    pub last: f32,
     /// The recent samples, from index `head` on.
     buffer: Vec<f32>,
     head: usize,
@@ -175,12 +173,18 @@ impl Detector {
             speech_from: 0,
             silent_from: 0,
             triggered: false,
+            last: 0.0,
             buffer: vec![],
             head: 0,
             start: None,
             #[cfg(test)]
             script: vec![],
         }
+    }
+
+    /// The pause that ends an utterance, from now on, also the one in progress.
+    pub fn set_silence(&mut self, seconds: f32) {
+        self.silence = samples(seconds);
     }
 
     pub fn reset(&mut self) {
@@ -198,25 +202,37 @@ impl Detector {
 
     /// In an utterance: how long it has been silent, and where the utterance ends if it stays so.
     pub fn pause(&self) -> Option<(usize, usize)> {
-        let (_, silence) = self.rules();
+        let silence = self.silence;
         (self.start.is_some() && self.silent_from > 0).then(|| {
             // It ends with the first window that completes the pause, which is cut off to the sample.
             (self.seen - self.silent_from, self.silent_from + silence.div_ceil(WINDOW) * WINDOW - silence)
         })
     }
 
-    /// The threshold and the pause that end an utterance, tightened once it is long.
-    fn rules(&self) -> (f32, usize) {
-        if self.buffer.len() > LONG { (LONG_THRESHOLD, samples(LONG_SILENCE)) } else { (self.threshold, self.silence) }
+    /// Ends the utterance in progress where `pause` says, as if it had been silent long enough. `None`: none, or
+    /// somebody speaks.
+    pub fn end(&mut self) -> Option<Segment> {
+        let (_, end) = self.pause()?;
+        let start = self.start.take()?;
+        let audio = self.buffer[start - self.head..end - self.head].to_vec();
+        self.drop_until(end);
+        (self.speech_from, self.silent_from, self.triggered) = (0, 0, false);
+        Some((start, audio))
+    }
+
+    /// Drops what was said before sample `at` of the utterance in progress, which goes on from there.
+    pub fn split(&mut self, at: usize) {
+        self.drop_until(at);
+        self.start = Some(at);
     }
 
     /// Takes the next window; the utterance it ends.
     pub fn accept(&mut self, window: &[f32]) -> Option<Segment> {
-        let (threshold, silence) = self.rules();
+        let silence = self.silence;
         self.buffer.extend_from_slice(window);
         let tail = self.head + self.buffer.len();
         let look_back = 2 * WINDOW + self.min_speech;
-        if self.speech(window, threshold, silence) {
+        if self.speech(window) {
             if self.start.is_none() {
                 self.start = Some(tail.saturating_sub(look_back).max(self.head));
             }
@@ -241,10 +257,12 @@ impl Detector {
         }
     }
 
-    fn speech(&mut self, window: &[f32], threshold: f32, silence: usize) -> bool {
+    fn speech(&mut self, window: &[f32]) -> bool {
+        let threshold = self.threshold;
         let probability = self.state.probability(window);
         #[cfg(test)]
         let probability = self.script.pop().unwrap_or(probability);
+        self.last = probability;
         self.seen += WINDOW;
         if probability > threshold {
             self.silent_from = 0;
@@ -267,7 +285,7 @@ impl Detector {
         if self.silent_from == 0 {
             self.silent_from = self.seen;
         }
-        if self.seen - self.silent_from < silence {
+        if self.seen - self.silent_from < self.silence {
             return true;
         }
         (self.speech_from, self.silent_from, self.triggered) = (0, 0, false);

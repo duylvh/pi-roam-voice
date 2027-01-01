@@ -89,7 +89,28 @@ impl Tensor<'_> {
     }
 }
 
+impl Tensor<'_> {
+    /// A number of any kind the 8-bit models scale and shift with.
+    fn one(&self) -> Result<f32> {
+        let number = match self.kind { 1 => self.floats()?.first().copied(), _ => self.ints.first().map(|x| *x as f32).or(self.raw.first().map(|x| *x as f32)) };
+        number.context("an empty tensor")
+    }
+}
+
 impl<'a> Model<'a> {
+    /// The weights of a product or convolution in ONNX Runtime's dynamic 8 bits, as numbers again: `node` multiplies
+    /// whole numbers, its input 1 the weights and 3 what stands for zero; their scale is named like them.
+    pub fn dequantized(&self, node: &str) -> Result<Vec<f32>> {
+        let inputs = &self.node(node)?.inputs;
+        ensure!(inputs.len() == 4, "{node}: another operation");
+        let (weights, zero) = (self.tensor(inputs[1])?, self.tensor(inputs[3])?.one()?);
+        let scale = self.tensor(&inputs[1].replace("_quantized", "_scale"))?.one()?;
+        ensure!(weights.kind == 2 && weights.raw.len() == weights.shape.iter().product::<usize>(), "{node}: weights of another kind");
+        let out = weights.raw.iter().map(|x| (*x as f32 - zero) * scale).collect();
+        done_with(weights.raw);
+        Ok(out)
+    }
+
     pub fn parse(bytes: &'a [u8]) -> Result<Model<'a>> {
         let mut out = Model { tensors: HashMap::new(), nodes: HashMap::new() };
         let mut model = Fields(bytes);

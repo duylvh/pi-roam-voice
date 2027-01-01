@@ -1,6 +1,6 @@
 //! The inference behind the speech server: text to speech (Supertonic 3) and speech to text (Parakeet TDT 0.6B v3).
 //!
-//! Or speech to text with TinyASR, in one chosen language (`HEARD`, `load_heard`).
+//! Or speech to text with TinyASR, in one chosen language (`SPOKEN`, `load_spoken`).
 //!
 //! The server knows only this file: `MODELS` (what to download), `load_tts`, `load_stt` and the two traits. It splits
 //! text into sentences, puts the pause between them, serializes requests, and decides when models load and unload.
@@ -28,8 +28,9 @@ mod simd;
 mod supertonic;
 mod text;
 mod tiny;
+mod turn;
 
-pub use tiny::{load as load_heard, Heard, HEARD};
+pub use tiny::{load as load_spoken, Spoken, SPOKEN};
 
 /// One sentence to say.
 pub struct Sentence<'a> {
@@ -55,13 +56,34 @@ pub trait Tts: Send + Sync {
     fn say(&self, sentence: &Sentence, stop: &AtomicBool, sink: Sink) -> Result<()>;
 }
 
+/// What was heard, and how sure the recognizer was of it: of its words' parts on average, and of the least sure one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Said {
+    pub text: String,
+    pub sure: f32,
+    pub least: f32,
+}
+
 pub trait Stt: Send + Sync {
+    /// As `transcribe`, with how sure it is.
+    fn hear(&self, samples: &[f32], stop: &AtomicBool) -> Result<Option<Said>>;
+
     /// The text of `samples` (16 kHz mono, -1 to 1; up to about 32 s), trimmed; empty when nothing was said. The same
     /// samples always give the same text (the server reuses a decode it made ahead). `None` soon after `stop` is set: a
     /// decode nobody needs any more. Blocking. The server calls it from several threads at once: serialize inside if
     /// that is faster.
     fn transcribe(&self, samples: &[f32], stop: &AtomicBool) -> Result<Option<String>>;
 }
+
+/// Hears whether somebody who has just fallen silent has finished, or only pauses.
+pub trait Ends: Send + Sync {
+    /// How sure it is that they have finished, 0 to 1. `samples`: all of the utterance so far, its silence at the end
+    /// included; `heard`: a new one for each utterance, given back with more of the same samples each time, so that
+    /// only what is new is computed. Blocking, a few milliseconds.
+    fn finished(&self, heard: &mut Heard, samples: &[f32]) -> f32;
+}
+
+pub use turn::Heard;
 
 /// The output rate of `Tts::say`.
 pub const SAMPLE_RATE: u32 = 44_100;
@@ -81,6 +103,13 @@ pub fn load_stt(dir: &Path) -> Result<Box<dyn Stt>> {
     Ok(Box::new(stt))
 }
 
+/// Loads what hears the end of a turn from `dir`, as `load_tts`.
+pub fn load_ends(dir: &Path) -> Result<Box<dyn Ends>> {
+    let ends = turn::Nano::load(dir)?;
+    ends.finished(&mut Heard::default(), &[0.0; 16_000]);
+    Ok(Box::new(ends))
+}
+
 /// A file an engine needs, downloaded once.
 pub struct ModelFile {
     /// Its path below the model folder, with `/`.
@@ -94,6 +123,9 @@ pub struct ModelFile {
 
 /// Every file `load_tts` and `load_stt` read.
 pub const MODELS: &[ModelFile] = models::MODELS;
+
+/// The file `load_ends` reads.
+pub const ENDS: &[ModelFile] = models::ENDS;
 
 /// Paths below the model folder of files only earlier versions read: to delete once `MODELS` are there.
 pub const RETIRED: &[&str] = models::RETIRED;

@@ -4,10 +4,14 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { isCommand, roomOf } from "../bridge.ts";
-import { heardOf, languagesOf, resolved } from "../choice.ts";
+import { isCommand, logOf, roomOf } from "../bridge.ts";
+import { adopted, DEFAULT_SPEED, heardOf, languagesOf, modelOf, offerOf, resolved, speakingOf } from "../choice.ts";
 import { downloadOf } from "../executables.ts";
 import { executableName } from "../own-process.ts";
+import { writeLog } from "../page-log.ts";
+import { chosen, isBusy, isUsable, NO_PARTS, partsOf, presentIn, together } from "../parts.ts";
+import { saidOf } from "../read-aloud.ts";
+import { base64Of, isPlain, spoken, wavOf } from "../recording.ts";
 import { setupOf, voicesOf, whereOf } from "../speech.ts";
 import { microphoneError } from "../voice/engine.ts";
 import { Interruption, isEcho, meaningful } from "../voice/interruption.ts";
@@ -39,21 +43,17 @@ describe("the bridge", () => {
 		assert.equal(isCommand("not json"), false);
 		assert.equal(isCommand("null"), false);
 	});
+
+	it("keeps the page's log lines to itself", () => {
+		const line = JSON.stringify({ type: "log", client: "abc", events: [{ t: 0, message: "sent" }] });
+		assert.equal(isCommand(line), false);
+		assert.ok(writeLog("5c8a78d5-f196", logOf(line)));
+		assert.equal(logOf(JSON.stringify({ type: "reset" })), undefined);
+		assert.equal(writeLog("5c8a78d5-f196", { events: "none" }), false);
+	});
 });
 
 describe("the service's voices", () => {
-	it("reads /voices, and nothing of another shape", () => {
-		const voices = voicesOf(FAKE_VOICES);
-		assert.deepEqual(
-			voices?.voices.map((voice) => voice.id),
-			["supertonic-F1", "supertonic-M1"],
-		);
-		assert.equal(voices?.languages.length, 2);
-		assert.deepEqual([voices?.defaultVoice, voices?.defaultLanguage], ["supertonic-F1", "en"]);
-		for (const other of [null, { nothing: true }, { engines: [] }, { engines: [{ voices: [] }], default: {} }])
-			assert.equal(voicesOf(other), null);
-	});
-
 	it("hears a chosen language while the server has it, else as before", () => {
 		const voices = voicesOf(FAKE_VOICES);
 		assert.deepEqual(
@@ -78,28 +78,171 @@ describe("the service's voices", () => {
 		for (const text of ["", "a.", "я", "Hmm."]) assert.ok(!meaningful(text), text);
 	});
 
-	it("resolves a choice against the offer: the server's default for none and for what it doesn't have", () => {
+	it("reads /voices, and nothing of another shape", () => {
 		const voices = voicesOf(FAKE_VOICES);
-		const byDefault = { voice: "supertonic-F1", speed: 1.05, language: "en" };
-		assert.deepEqual(resolved(voices, null), byDefault);
-		const chosen = { engine: "supertonic", voice: "supertonic-M1", speed: 1.2, language: "de" };
-		assert.deepEqual(resolved(voices, chosen), { voice: "supertonic-M1", speed: 1.2, language: "de" });
-		// Saved when the speech service had Kokoro and Pocket: the default voice, the speed and the language kept.
-		for (const [engine, voice] of [
-			["kokoro", "kokoro-af_heart"],
-			["pocket", "pocket-alba"],
-		] as const)
-			assert.deepEqual(resolved(voices, { engine, voice, speed: 1.2, language: "de" }), {
-				...byDefault,
-				speed: 1.2,
-				language: "de",
-			});
-		assert.equal(resolved(voices, { ...chosen, language: "xx" }).language, "en");
-		assert.deepEqual(resolved(null, chosen), { voice: "supertonic-M1", speed: 1.2, language: "de" });
 		assert.deepEqual(
-			languagesOf(voices).map((language) => language.id),
+			voices?.voices.map((voice) => voice.id),
+			["supertonic-F1", "supertonic-M1"],
+		);
+		assert.equal(voices?.languages.length, 2);
+		assert.deepEqual([voices?.defaultVoice, voices?.defaultLanguage], ["supertonic-F1", "en"]);
+		for (const other of [null, { nothing: true }, { engines: [] }, { engines: [{ voices: [] }], default: {} }])
+			assert.equal(voicesOf(other), null);
+	});
+
+	it("give a person the Pi's voice in their own language and speed; the first voice until one is chosen", () => {
+		const voices = voicesOf(FAKE_VOICES);
+		const own = { speed: 1.2, language: "de" };
+		assert.deepEqual(resolved(voices, null, own), { voice: "supertonic-F1", ...own });
+		const speaker = { model: "supertonic", supertonic: "supertonic-M1", qwen: "" } as const;
+		assert.deepEqual(resolved(voices, speaker, own), { voice: "supertonic-M1", ...own });
+		assert.equal(resolved(voices, { ...speaker, supertonic: "supertonic-gone" }, own).voice, "supertonic-F1");
+		assert.equal(resolved(voices, speaker, { ...own, language: "xx" }).language, "en");
+		assert.deepEqual(resolved(null, speaker, own), { voice: "supertonic-M1", ...own });
+		assert.deepEqual(
+			languagesOf(offerOf(voices, "supertonic")).map((language) => language.id),
 			["en", "de"],
 		);
+	});
+
+	it("keep the speed and language of a person who once had a voice of their own; the voice itself counts for nobody", () => {
+		const old = { engine: "kokoro", voice: "kokoro-af_heart", speed: 1.3, language: "de" };
+		assert.deepEqual(speakingOf(null, old), { speed: 1.3, language: "de" });
+		assert.deepEqual(speakingOf({ speed: 1 }, old), { speed: 1 });
+		assert.deepEqual(speakingOf(null, null), { speed: DEFAULT_SPEED });
+	});
+});
+
+describe("Qwen", () => {
+	const [quick, qwen] = FAKE_VOICES.engines;
+	const one = { id: "qwen-1a", name: "Me", made: true, language: "" };
+	const two = { id: "qwen-2b", name: "Oma", made: true, language: "de" };
+	const offered = (state: string, voices = [one, two], supertonic = "ready") =>
+		voicesOf({
+			...FAKE_VOICES,
+			engines: [
+				{ ...quick, state: supertonic },
+				{ ...qwen, state, voices },
+			],
+		});
+	const speaker = { model: "qwen", supertonic: "supertonic-M1", qwen: "qwen-2b" } as const;
+	const own = { speed: 1.2, language: "de" };
+
+	it("speaks once it is chosen, can be used and has a voice; else Supertonic does, in its own voice", () => {
+		assert.equal(resolved(offered("ready"), speaker, own).voice, "qwen-2b");
+		assert.equal(resolved(offered("ready"), { ...speaker, qwen: "" }, own).voice, "qwen-1a", "its first");
+		assert.equal(resolved(offered("slow"), speaker, own).voice, "supertonic-M1");
+		assert.equal(resolved(offered("ready", []), speaker, own).voice, "supertonic-M1");
+		assert.equal(resolved(offered("ready"), { ...speaker, model: "supertonic" }, own).voice, "supertonic-M1");
+	});
+
+	it("speaks alone where Supertonic isn't there; without a voice nobody does", () => {
+		const alone = offered("ready", [one], "missing");
+		assert.deepEqual([alone?.voices, alone?.defaultVoice], [[], ""]);
+		assert.equal(modelOf(alone, null), "qwen");
+		assert.equal(resolved(alone, null, own).voice, "qwen-1a");
+		assert.equal(resolved(offered("ready", [], "missing"), null, own).voice, "");
+	});
+
+	it("makes the voice of who manages the Pi everyone's, where nobody chose yet", () => {
+		const old = { engine: "supertonic", voice: "supertonic-M1", ...own };
+		assert.deepEqual(adopted(offered("ready"), null, old), { model: "supertonic", voice: "supertonic-M1" });
+		assert.deepEqual(adopted(offered("ready"), null, { ...old, engine: "qwen", voice: "qwen-2b" }), {
+			model: "qwen",
+			voice: "qwen-2b",
+		});
+		for (const nothing of [
+			adopted(offered("ready"), speaker, old),
+			adopted(offered("ready"), null, null),
+			adopted(offered("ready"), null, { ...old, voice: "supertonic-gone" }),
+			adopted(null, null, old),
+		])
+			assert.equal(nothing, undefined);
+	});
+
+	it("takes a WAV file of one channel, whatever was picked", () => {
+		const wav = wavOf(new Float32Array([0.25, -1, 1]));
+		const view = new DataView(wav.buffer);
+		assert.equal(Buffer.from(wav.subarray(0, 4)).toString(), "RIFF");
+		assert.deepEqual([view.getUint16(22, true), view.getUint32(24, true), view.getUint32(40, true)], [1, 24000, 6]);
+		assert.deepEqual(
+			[44, 46, 48].map((at) => view.getInt16(at, true)),
+			[8192, -32768, 32767],
+		);
+		// One that is like this already goes as it was picked.
+		const listed = new Uint8Array([
+			...wav.subarray(0, 12),
+			...Buffer.from("LIST\x03\0\0\0abc\0"),
+			...wav.subarray(12),
+		]);
+		assert.ok(isPlain(wav) && isPlain(listed));
+		const stereo = wav.slice();
+		stereo[22] = 2;
+		for (const other of [stereo, wav.subarray(0, 20), Buffer.from("ID3 something else entirely, an MP3")])
+			assert.equal(isPlain(new Uint8Array(other)), false);
+		const long = new Uint8Array(100_000).map((_, n) => n % 251);
+		assert.equal(base64Of(long), Buffer.from(long).toString("base64"));
+	});
+});
+
+describe("a recording for a voice", () => {
+	/** Speech (loud) and silence by turns, in seconds, at 1 kHz. */
+	const sound = (...lengths: number[]) =>
+		Float32Array.from(
+			lengths.flatMap((seconds, n) => new Array<number>(seconds * 1000).fill(n % 2 === 1 ? 0.3 : 0.0005)),
+		);
+	const cut = (samples: Float32Array) => {
+		const { start, end } = spoken(samples, 1000);
+		return [start / 1000, end / 1000];
+	};
+
+	it("is cut close to its first and last sound", () => {
+		assert.deepEqual(cut(sound(2, 8, 3)), [1.955, 10.045]);
+		assert.deepEqual(cut(sound(0, 8, 0.02)), [0, 8.02], "nothing is made up");
+		assert.deepEqual(cut(sound(1, 4, 1, 4, 1)), [0.955, 10.045], "a pause within stays");
+		assert.deepEqual(cut(sound(5)), [0, 0]);
+	});
+
+	it("is cut at its last pause before 15 s where it is longer than half a minute", () => {
+		assert.deepEqual(cut(sound(0, 6, 1, 5, 1, 40)), [0, 12.045]);
+		assert.deepEqual(cut(sound(0, 40)), [0, 15.065], "none there: at 15 s");
+	});
+
+	it("says what was read, unless something else was said", () => {
+		const read = "Guten Morgen! Ich habe gerade Kaffee gemacht, und die Sonne scheint.";
+		assert.equal(saidOf(read, "Guten morgen ich habe grade Kaffee gemacht und die Sonne scheint"), read);
+		assert.equal(saidOf(read, ""), read);
+		assert.equal(saidOf(read, "Heute lese ich etwas ganz anderes vor."), "Heute lese ich etwas ganz anderes vor.");
+		assert.equal(saidOf("早上好！我刚煮好咖啡。", "早上好我刚煮好咖啡"), "早上好！我刚煮好咖啡。");
+	});
+});
+
+describe("the downloads", () => {
+	const part = (state: string, done = 0) => ({ state, done, total: 100, error: null });
+	const parts = (parakeet: string, supertonic: string, qwen: string) =>
+		partsOf({ parts: { parakeet: part(parakeet, 100), supertonic: part(supertonic, 50), qwen: part(qwen) } });
+
+	it("are read by part; an older server has the first two as one, and no Qwen", () => {
+		const read = partsOf({ parts: { parakeet: part("ready"), qwen: { ...part("slow"), speed: { factor: 1.4 } } } });
+		assert.deepEqual([read.parakeet.state, read.supertonic.state, read.qwen.factor], ["ready", "none", 1.4]);
+		const old = partsOf({ state: "ready", done: 7, total: 7, error: null });
+		assert.deepEqual([old.parakeet.total, old.supertonic.state, old.qwen.state], [7, "ready", "none"]);
+		for (const other of [null, {}, { state: "new" }, "x"]) assert.deepEqual(partsOf(other), NO_PARTS);
+	});
+
+	it("make voice mode usable with the recognizer and one engine, whatever still comes", () => {
+		assert.ok(isUsable(parts("ready", "ready", "downloading")) && isUsable(parts("ready", "missing", "slow")));
+		assert.ok(!isUsable(parts("downloading", "ready", "ready")) && !isUsable(parts("ready", "missing", "checking")));
+		assert.ok(isBusy(parts("ready", "ready", "checking")) && !isBusy(parts("ready", "failed", "missing")));
+	});
+
+	it("bring the recognizer along, never without an engine", () => {
+		assert.deepEqual(chosen(["qwen"]), ["parakeet", "qwen"]);
+		assert.deepEqual(chosen(["qwen", "supertonic", "parakeet"]), ["parakeet", "supertonic", "qwen"]);
+		assert.deepEqual(chosen(["parakeet"]), []);
+		const now = parts("ready", "downloading", "missing");
+		assert.deepEqual(presentIn(now), ["parakeet", "supertonic"]);
+		assert.deepEqual(together(now, presentIn(now)), { done: 150, total: 200, problem: null });
 	});
 });
 
@@ -160,6 +303,7 @@ describe("the agent's echo", () => {
 			cutSpeech: () => did.push("cut"),
 			stopRun: () => did.push("stop"),
 			dropStream: () => {},
+			release: () => {},
 			log: () => {},
 			now: () => now,
 		});

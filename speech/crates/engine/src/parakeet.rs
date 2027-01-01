@@ -5,7 +5,7 @@
 use crate::features::{Features, MELS};
 use crate::gguf::{with_file, Kind, Model, BLOCK};
 use crate::matrix::{After, Aligned, Blocks, Bytes, Linear};
-use crate::nn::{glu, largest, lstm, no_extra, silu, Depthwise, LayerNorm, Memory, Packed};
+use crate::nn::{glu, largest, lstm, no_extra, silu, softmax, Depthwise, LayerNorm, Memory, Packed};
 use crate::pool::{pool, Out};
 use anyhow::{ensure, Result};
 use std::path::Path;
@@ -336,7 +336,8 @@ impl Parakeet {
         })
     }
 
-    fn search(&self, encoded: &[f32], stop: &AtomicBool) -> Option<Vec<usize>> {
+    /// The tokens, each with how likely it was (0 to 1).
+    fn search(&self, encoded: &[f32], stop: &AtomicBool) -> Option<Vec<(usize, f32)>> {
         let blank = self.symbols.len() - 1;
         let predicted = |said: &[f32]| apply(&self.joiner.predicted, 1, &Bytes::new(1, STATE, said));
         let (mut said, mut state) = (predicted(&self.start.0), self.start.1.clone());
@@ -350,7 +351,9 @@ impl Parakeet {
             let token = largest(&scores[..=blank]);
             let mut skip = largest(&scores[blank + 1..]);
             if token != blank {
-                tokens.push(token);
+                let mut likely = scores[..=blank].to_vec();
+                softmax(&mut likely);
+                tokens.push((token, likely[token]));
                 said = predicted(&self.predictor.next(token, &mut state));
                 here += 1;
             }
@@ -362,18 +365,26 @@ impl Parakeet {
     }
 
     /// None once stopped.
-    pub fn transcribe(&self, samples: &[f32], stop: &AtomicBool) -> Option<String> {
-        if samples.len() < 160 { return Some(String::new()); }
+    pub fn transcribe(&self, samples: &[f32], stop: &AtomicBool) -> Option<String> { self.hear(samples, stop).map(|said| said.text) }
+
+    /// None once stopped.
+    pub fn hear(&self, samples: &[f32], stop: &AtomicBool) -> Option<crate::Said> {
+        if samples.len() < 160 { return Some(crate::Said::default()); }
         let _one = self.one.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if stop.load(Relaxed) { return None; }
         let _session = pool().session();
         let encoded = self.encoder.encode(&self.features.compute(samples), stop)?;
-        let text: String = self.search(&encoded, stop)?.iter().map(|t| self.symbols[*t].as_str()).collect();
-        Some(text.trim().to_string())
+        let tokens = self.search(&encoded, stop)?;
+        let text: String = tokens.iter().map(|(token, _)| self.symbols[*token].as_str()).collect();
+        // Marks at a sentence's end say nothing about whether there were words.
+        let words = tokens.iter().filter(|(token, _)| self.symbols[*token].chars().any(char::is_alphanumeric));
+        let (count, sum, least) = words.fold((0, 0.0, 1f32), |(count, sum, least), (_, likely)| (count + 1, sum + likely, least.min(*likely)));
+        Some(crate::Said { text: text.trim().to_string(), sure: if count == 0 { 0.0 } else { sum / count as f32 }, least: if count == 0 { 0.0 } else { least } })
     }
 }
 
 impl crate::Stt for Parakeet {
+    fn hear(&self, samples: &[f32], stop: &AtomicBool) -> Result<Option<crate::Said>> { Ok(Parakeet::hear(self, samples, stop)) }
     fn transcribe(&self, samples: &[f32], stop: &AtomicBool) -> Result<Option<String>> { Ok(Parakeet::transcribe(self, samples, stop)) }
 }
 

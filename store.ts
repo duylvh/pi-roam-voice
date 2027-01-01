@@ -4,6 +4,7 @@
 // layer admits them).
 
 import {
+	arr,
 	bool,
 	eq,
 	type FacetHost,
@@ -17,6 +18,7 @@ import {
 	str,
 	union,
 } from "@earendil-works/pi-roam/v1";
+import { Ends, Model } from "./contract.ts";
 import { voicePlugin } from "./plugin.ts";
 
 /** A speech service as stored: `token` is its secret's handle in Secrets, `""` while none is set. */
@@ -37,8 +39,17 @@ const StoredSetup = obj({ speech: str(), here: bool(), licence: str(), by: str()
 /** The voices' licence, by the commit of the files it came with: other files' licence would be asked for anew. */
 export const LICENCE = "supertonic-3@3cadd1ee6394adea1bd021217a0e650ede09a323";
 
+/** The parts chosen for a speech service here (`PARTS`), by whom and when (ms). */
+const StoredWant = obj({ speech: str(), parts: arr(str()), by: str(), at: num() });
+
+/** What speaks for everyone (`Speaker`), per speech service. */
+const StoredSpeaker = obj({ speech: str(), model: Model, supertonic: str(), qwen: str() });
+
+/** What ends an utterance (`Ends`), per speech service. */
+const StoredEnds = obj({ speech: str(), ends: Ends });
+
 export const VoiceStore = voicePlugin.local("store", {
-	version: 3,
+	version: 7,
 	params: {},
 	members: {
 		speeches: queries(StoredSpeech, { one: obj({ speech: str() }), all: obj({}) }),
@@ -48,15 +59,31 @@ export const VoiceStore = voicePlugin.local("store", {
 		setups: queries(StoredSetup, { all: obj({}) }),
 		/** Chooses where it runs. Here, it starts only once `LICENCE` was accepted (`accept`), now or before. */
 		choose: method(obj({ speech: str(), here: bool() })),
-		/** Keeps that `by` accepted `LICENCE` for a speech service (the first stays), and has it run here. */
-		accept: method(obj({ speech: str(), by: str() })),
+		/** What is downloaded here, as chosen; none: from before one could choose, the recognizer and Supertonic. */
+		wants: queries(StoredWant, { all: obj({}) }),
+		/** Keeps that `by` chose `parts` for a speech service (with Supertonic: accepted `LICENCE`), and has it run here. */
+		accept: method(obj({ speech: str(), by: str(), parts: arr(str()) })),
+		/** `parts` alone, nothing else changed. */
+		want: method(obj({ speech: str(), by: str(), parts: arr(str()) })),
 		/** Takes an acceptance back: it runs here no more until somebody accepts again; the place chosen stays. */
 		forget: method(obj({ speech: str() })),
 		clearSpeech: method(obj({ speech: str() })),
+		/** What speaks, for everyone. */
+		speakers: queries(StoredSpeaker, { one: obj({ speech: str() }), all: obj({}) }),
+		/** Has `model` speak, in `voice`, else in the one it had. */
+		speak: method(obj({ speech: str(), model: Model, voice: str() })),
+		/** What ends an utterance; no row: a fixed pause. */
+		endings: queries(StoredEnds, { all: obj({}) }),
+		end: method(StoredEnds),
+		/** Has it speak as Global's does again. */
+		unspeak: method(obj({ speech: str() })),
 	},
 });
 
-/** One row per speech service. */
+/** More Speech services than a Pi has: Global's, and one per place that has its own. */
+export const MOST = 1000;
+
+/** Global's Speech service alone: the ones of other places have no address, they only choose what speaks. */
 const Speeches = voicePlugin.table("speeches", {
 	version: 1,
 	columns: { speech: str(), url: str(), token: str() },
@@ -77,12 +104,36 @@ const Setups = voicePlugin.table("setups", {
 	key: ["speech"],
 });
 
+/** One row per speech service whose downloads were chosen; `parts` with commas between. */
+const Wants = voicePlugin.table("wants", {
+	version: 1,
+	columns: { speech: str(), parts: str(), by: str(), at: num() },
+	key: ["speech"],
+});
+
+/** One row per speech service whose model or voice was chosen. */
+const Speakers = voicePlugin.table("speakers", {
+	version: 1,
+	columns: { speech: str(), model: str(), supertonic: str(), qwen: str() },
+	key: ["speech"],
+});
+
+/** What ends an utterance, of Global's Speech service. */
+const Endings = voicePlugin.table("endings", {
+	version: 1,
+	columns: { speech: str(), ends: str() },
+	key: ["speech"],
+});
+
 /** Serves `VoiceStore` on `host`. */
 export function serveStore(host: FacetHost<PiRoamPrincipal>): void {
 	host.serve(VoiceStore, (_params, self) => {
 		const speeches = self.table(Speeches);
 		const owns = self.table(Owns);
 		const setups = self.table(Setups);
+		const speakers = self.table(Speakers);
+		const wants = self.table(Wants);
+		const endings = self.table(Endings);
 		return {
 			speeches: self.queries(
 				speeches,
@@ -109,21 +160,71 @@ export function serveStore(host: FacetHost<PiRoamPrincipal>): void {
 				},
 				{ all: (_args: Record<string, never>) => query(Setups) },
 			),
+			wants: self.queries(
+				wants,
+				{
+					map: ({ speech, parts, by, at }) => ({ speech, parts: parts.split(","), by, at }),
+					reads: ["speech", "parts", "by", "at"],
+				},
+				{ all: (_args: Record<string, never>) => query(Wants) },
+			),
+			speakers: self.queries(
+				speakers,
+				{
+					map: ({ speech, model, supertonic, qwen }) => ({ speech, model: model as Model, supertonic, qwen }),
+					reads: ["speech", "model", "supertonic", "qwen"],
+				},
+				{
+					one: ({ speech }: { speech: string }) => query(Speakers).where((row) => eq(row.speech, speech)),
+					all: (_args: Record<string, never>) => query(Speakers),
+				},
+			),
+			speak: ({ speech, model, voice }, ctx) =>
+				self.tx(async (tx) => {
+					const { supertonic, qwen } = (await tx.get(speakers, { speech })) ?? { supertonic: "", qwen: "" };
+					const next = { supertonic, qwen, ...(voice === "" ? {} : { [model]: voice }) };
+					tx.put(speakers, { speech, model, ...next });
+					return null;
+				}, ctx),
+			endings: self.queries(
+				endings,
+				{ map: ({ speech, ends }) => ({ speech, ends: ends as Ends }), reads: ["speech", "ends"] },
+				{ all: (_args: Record<string, never>) => query(Endings) },
+			),
+			end: ({ speech, ends }, ctx) =>
+				self.tx(async (tx) => {
+					tx.put(endings, { speech, ends });
+					return null;
+				}, ctx),
+			unspeak: ({ speech }, ctx) =>
+				self.tx(async (tx) => {
+					tx.delete(speakers, { speech });
+					return null;
+				}, ctx),
 			choose: ({ speech, here }, ctx) =>
 				self.tx(async (tx) => {
 					const row = await tx.get(setups, { speech });
 					// It ran here before a licence was asked for: that stays so.
 					const running = (await tx.get(owns, { speech }))?.on ?? false;
+					const chosen = await tx.get(wants, { speech });
 					if (row === undefined) tx.put(setups, { speech, here, licence: "", by: "", at: 0 });
 					else tx.update(setups, { speech }, { here });
-					tx.put(owns, { speech, on: here && (running || row?.licence === LICENCE) });
+					tx.put(owns, { speech, on: here && (running || row?.licence === LICENCE || chosen !== undefined) });
 					return null;
 				}, ctx),
-			accept: ({ speech, by }, ctx) =>
+			want: ({ speech, by, parts }, ctx) =>
+				self.tx(async (tx) => {
+					tx.put(wants, { speech, parts: parts.join(","), by, at: Date.now() });
+					return null;
+				}, ctx),
+			accept: ({ speech, by, parts }, ctx) =>
 				self.tx(async (tx) => {
 					const row = await tx.get(setups, { speech });
 					if (row?.licence === LICENCE) tx.update(setups, { speech }, { here: true });
-					else tx.put(setups, { speech, here: true, licence: LICENCE, by, at: Date.now() });
+					else if (parts.includes("supertonic"))
+						tx.put(setups, { speech, here: true, licence: LICENCE, by, at: Date.now() });
+					else tx.put(setups, { speech, here: true, licence: "", by: "", at: 0 });
+					tx.put(wants, { speech, parts: parts.join(","), by, at: Date.now() });
 					tx.put(owns, { speech, on: true });
 					return null;
 				}, ctx),
@@ -132,6 +233,7 @@ export function serveStore(host: FacetHost<PiRoamPrincipal>): void {
 					const here = (await tx.get(setups, { speech }))?.here ?? (await tx.get(owns, { speech }))?.on ?? true;
 					tx.put(setups, { speech, here, licence: "", by: "", at: 0 });
 					tx.put(owns, { speech, on: false });
+					tx.delete(wants, { speech });
 					return null;
 				}, ctx),
 			setSpeech: ({ speech, url, token }, ctx) =>
@@ -146,6 +248,9 @@ export function serveStore(host: FacetHost<PiRoamPrincipal>): void {
 					tx.delete(speeches, { speech });
 					tx.delete(owns, { speech });
 					tx.delete(setups, { speech });
+					tx.delete(wants, { speech });
+					tx.delete(endings, { speech });
+					tx.delete(speakers, { speech });
 					return null;
 				}, ctx),
 		};

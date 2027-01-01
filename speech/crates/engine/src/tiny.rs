@@ -2,14 +2,14 @@
 //! A pack is downloaded when somebody first speaks its language, so none of this is in `MODELS`.
 
 use crate::pool::pool;
-use crate::{ModelFile, Stt};
+use crate::{ModelFile, Said, Stt};
 use anyhow::{anyhow, Context, Result};
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-/// A language TinyASR hears.
-pub struct Heard {
+/// A language somebody may speak to TinyASR.
+pub struct Spoken {
     pub id: &'static str,
     /// Its own name.
     pub name: &'static str,
@@ -18,7 +18,7 @@ pub struct Heard {
     pack: &'static ModelFile,
 }
 
-impl Heard {
+impl Spoken {
     /// The files `load` reads.
     pub fn files(&self) -> [&'static ModelFile; 2] {
         [self.pack, &VAD]
@@ -30,12 +30,12 @@ struct Tiny {
     code: &'static str,
 }
 
-/// Loads the recognizer of `heard` from `dir`, which has its `files`.
-pub fn load(dir: &Path, heard: &Heard) -> Result<Box<dyn Stt>> {
-    let (asr, vad) = (unzipped(dir, heard.pack)?, unzipped(dir, &VAD)?);
-    let mut models = tinyasr::Models::load(tinyasr::Files { asr: &asr, vad: &vad }).map_err(|why| anyhow!("{}: {why}", heard.pack.path))?;
+/// Loads the recognizer of `spoken` from `dir`, which has its `files`.
+pub fn load(dir: &Path, spoken: &Spoken) -> Result<Box<dyn Stt>> {
+    let (asr, vad) = (unzipped(dir, spoken.pack)?, unzipped(dir, &VAD)?);
+    let mut models = tinyasr::Models::load(tinyasr::Files { asr: &asr, vad: &vad }).map_err(|why| anyhow!("{}: {why}", spoken.pack.path))?;
     models.set_parallel_for(pool().threads, |tasks, task| pool().run(tasks, task));
-    Ok(Box::new(Tiny { models, code: heard.code }))
+    Ok(Box::new(Tiny { models, code: spoken.code }))
 }
 
 fn unzipped(dir: &Path, file: &ModelFile) -> Result<Vec<u8>> {
@@ -46,7 +46,7 @@ fn unzipped(dir: &Path, file: &ModelFile) -> Result<Vec<u8>> {
 }
 
 impl Stt for Tiny {
-    fn transcribe(&self, samples: &[f32], stop: &AtomicBool) -> Result<Option<String>> {
+    fn hear(&self, samples: &[f32], stop: &AtomicBool) -> Result<Option<Said>> {
         let _awake = pool().session();
         let mut pieces = tinyasr::Transcription::new(&self.models, self.code, tinyasr::DEFAULT_BEAM).map_err(|why| anyhow!(why))?;
         pieces.push(samples);
@@ -65,7 +65,13 @@ impl Stt for Tiny {
             }
         }
         // Its guess that the speaker was cut off: the pause that ended the utterance decides that.
-        Ok(Some(text.trim().trim_end_matches("...").to_string()))
+        let text = text.trim().trim_end_matches("...").to_string();
+        // It does not say how sure it is: whether a word is a cough is the detector's to say.
+        Ok(Some(Said { text, sure: 1.0, least: 1.0 }))
+    }
+
+    fn transcribe(&self, samples: &[f32], stop: &AtomicBool) -> Result<Option<String>> {
+        Ok(self.hear(samples, stop)?.map(|said| said.text))
     }
 }
 
@@ -118,85 +124,85 @@ static YUE: ModelFile = file!("yue.tzf.gz", 39728127, "8e7cce5aed5c546930259bb7f
 static ZH: ModelFile = file!("zh.tzf.gz", 37248428, "533cd1ccf30fc6f4e0308dfa81f80f0323bacc51a927c1850a24e7a8e176bb59");
 
 /// The languages, by their code. Where two packs have one, the one TinyASR's own benchmark uses.
-pub static HEARD: &[Heard] = &[
-    Heard { id: "af", name: "Afrikaans", code: "af", pack: &NL_SV_NO_DA_IS_AF },
-    Heard { id: "am", name: "አማርኛ", code: "am", pack: &AM },
-    Heard { id: "ar", name: "العربية", code: "ar", pack: &AR },
-    Heard { id: "as", name: "অসমীয়া", code: "as", pack: &GU_BN_PA_SI_OR_AS },
-    Heard { id: "az", name: "Azərbaycanca", code: "az", pack: &TR_AZ },
-    Heard { id: "ba", name: "Башҡортса", code: "ba", pack: &TT_BA },
-    Heard { id: "be", name: "Беларуская", code: "be", pack: &BE },
-    Heard { id: "bg", name: "Български", code: "bg", pack: &BG_SR_HR_BS_SL_MK },
-    Heard { id: "bn", name: "বাংলা", code: "bn", pack: &BN },
-    Heard { id: "bs", name: "Bosanski", code: "bs", pack: &BG_SR_HR_BS_SL_MK },
-    Heard { id: "ckb", name: "کوردی (سۆرانی)", code: "ku-Sorani", pack: &KU },
-    Heard { id: "cs", name: "Čeština", code: "cs", pack: &PL_CS_SK },
-    Heard { id: "da", name: "Dansk", code: "da", pack: &NL_SV_NO_DA_IS_AF },
-    Heard { id: "de", name: "Deutsch", code: "de", pack: &FR_DE },
-    Heard { id: "el", name: "Ελληνικά", code: "el", pack: &EL },
-    Heard { id: "en", name: "English", code: "en", pack: &EN_RU_UK },
-    Heard { id: "es", name: "Español", code: "es", pack: &EN_ES_IT_PT },
-    Heard { id: "et", name: "Eesti", code: "et", pack: &HU_FI_ET },
-    Heard { id: "fa", name: "فارسی", code: "fa", pack: &FA },
-    Heard { id: "fi", name: "Suomi", code: "fi", pack: &HU_FI_ET },
-    Heard { id: "fr", name: "Français", code: "fr", pack: &FR_DE },
-    Heard { id: "gu", name: "ગુજરાતી", code: "gu", pack: &GU_BN_PA_SI_OR_AS },
-    Heard { id: "he", name: "עברית", code: "he", pack: &HE },
-    Heard { id: "hi", name: "हिन्दी", code: "hi", pack: &HI_MR_UR },
-    Heard { id: "hr", name: "Hrvatski", code: "hr", pack: &BG_SR_HR_BS_SL_MK },
-    Heard { id: "hu", name: "Magyar", code: "hu", pack: &HU_FI_ET },
-    Heard { id: "hy", name: "Հայերեն", code: "hy", pack: &KA_HY },
-    Heard { id: "id", name: "Bahasa Indonesia", code: "id", pack: &ID_MS },
-    Heard { id: "is", name: "Íslenska", code: "is", pack: &NL_SV_NO_DA_IS_AF },
-    Heard { id: "it", name: "Italiano", code: "it", pack: &EN_ES_IT_PT },
-    Heard { id: "ja", name: "日本語", code: "ja", pack: &JA },
-    Heard { id: "ka", name: "ქართული", code: "ka", pack: &KA_HY },
-    Heard { id: "kk", name: "Қазақша", code: "kk", pack: &KK_KY },
-    Heard { id: "km", name: "ខ្មែរ", code: "km", pack: &EN_KM },
-    Heard { id: "kn", name: "ಕನ್ನಡ", code: "kn", pack: &TA_TE_KN_ML },
-    Heard { id: "ko", name: "한국어", code: "ko", pack: &KO },
-    Heard { id: "ku", name: "Kurdî (Kurmancî)", code: "ku-Kurmanji", pack: &KU },
-    Heard { id: "ky", name: "Кыргызча", code: "ky", pack: &KK_KY },
-    Heard { id: "lo", name: "ລາວ", code: "lo", pack: &TH_LO },
-    Heard { id: "lt", name: "Lietuvių", code: "lt", pack: &LT_LV },
-    Heard { id: "lv", name: "Latviešu", code: "lv", pack: &LT_LV },
-    Heard { id: "mk", name: "Македонски", code: "mk", pack: &BG_SR_HR_BS_SL_MK },
-    Heard { id: "ml", name: "മലയാളം", code: "ml", pack: &TA_TE_KN_ML },
-    Heard { id: "mn", name: "Монгол", code: "mn", pack: &MN },
-    Heard { id: "mr", name: "मराठी", code: "mr", pack: &HI_MR_UR },
-    Heard { id: "ms", name: "Bahasa Melayu", code: "ms", pack: &ID_MS },
-    Heard { id: "my", name: "မြန်မာ", code: "my", pack: &MY },
-    Heard { id: "nb", name: "Norsk (bokmål)", code: "no-Bokmål", pack: &NL_SV_NO_DA_IS_AF },
-    Heard { id: "nl", name: "Nederlands", code: "nl", pack: &NL_SV_NO_DA_IS_AF },
-    Heard { id: "nn", name: "Norsk (nynorsk)", code: "no-Nynorsk", pack: &NL_SV_NO_DA_IS_AF },
-    Heard { id: "or", name: "ଓଡ଼ିଆ", code: "or", pack: &GU_BN_PA_SI_OR_AS },
-    Heard { id: "pa", name: "ਪੰਜਾਬੀ", code: "pa", pack: &GU_BN_PA_SI_OR_AS },
-    Heard { id: "pl", name: "Polski", code: "pl", pack: &PL_CS_SK },
-    Heard { id: "pt", name: "Português", code: "pt", pack: &EN_ES_IT_PT },
-    Heard { id: "ro", name: "Română", code: "ro", pack: &RO_SQ },
-    Heard { id: "ru", name: "Русский", code: "ru", pack: &EN_RU_UK },
-    Heard { id: "si", name: "සිංහල", code: "si", pack: &GU_BN_PA_SI_OR_AS },
-    Heard { id: "sk", name: "Slovenčina", code: "sk", pack: &PL_CS_SK },
-    Heard { id: "sl", name: "Slovenščina", code: "sl", pack: &BG_SR_HR_BS_SL_MK },
-    Heard { id: "sq", name: "Shqip", code: "sq", pack: &RO_SQ },
-    Heard { id: "sr", name: "Српски", code: "sr", pack: &BG_SR_HR_BS_SL_MK },
-    Heard { id: "sr-Latn", name: "Srpski", code: "sr_latn", pack: &BG_SR_HR_BS_SL_MK },
-    Heard { id: "sv", name: "Svenska", code: "sv", pack: &NL_SV_NO_DA_IS_AF },
-    Heard { id: "ta", name: "தமிழ்", code: "ta", pack: &TA_TE_KN_ML },
-    Heard { id: "te", name: "తెలుగు", code: "te", pack: &TA_TE_KN_ML },
-    Heard { id: "tg", name: "Тоҷикӣ", code: "tg", pack: &TG },
-    Heard { id: "th", name: "ไทย", code: "th", pack: &TH_LO },
-    Heard { id: "tk", name: "Türkmençe", code: "tk", pack: &TK },
-    Heard { id: "tr", name: "Türkçe", code: "tr", pack: &TR_AZ },
-    Heard { id: "tt", name: "Татарча", code: "tt", pack: &TT_BA },
-    Heard { id: "uk", name: "Українська", code: "uk", pack: &EN_RU_UK },
-    Heard { id: "ur", name: "اردو", code: "ur", pack: &HI_MR_UR },
-    Heard { id: "uz-Cyrl", name: "Ўзбекча", code: "uz-Cyrl", pack: &UZ },
-    Heard { id: "uz-Latn", name: "Oʻzbekcha", code: "uz-Latn", pack: &UZ },
-    Heard { id: "vi", name: "Tiếng Việt", code: "vi", pack: &VI },
-    Heard { id: "yue", name: "粵語", code: "yue", pack: &YUE },
-    Heard { id: "zh-Hans", name: "简体中文", code: "zh-Hans", pack: &ZH },
-    Heard { id: "zh-Hant", name: "繁體中文", code: "zh-Hant", pack: &ZH },
+pub static SPOKEN: &[Spoken] = &[
+    Spoken { id: "af", name: "Afrikaans", code: "af", pack: &NL_SV_NO_DA_IS_AF },
+    Spoken { id: "am", name: "አማርኛ", code: "am", pack: &AM },
+    Spoken { id: "ar", name: "العربية", code: "ar", pack: &AR },
+    Spoken { id: "as", name: "অসমীয়া", code: "as", pack: &GU_BN_PA_SI_OR_AS },
+    Spoken { id: "az", name: "Azərbaycanca", code: "az", pack: &TR_AZ },
+    Spoken { id: "ba", name: "Башҡортса", code: "ba", pack: &TT_BA },
+    Spoken { id: "be", name: "Беларуская", code: "be", pack: &BE },
+    Spoken { id: "bg", name: "Български", code: "bg", pack: &BG_SR_HR_BS_SL_MK },
+    Spoken { id: "bn", name: "বাংলা", code: "bn", pack: &BN },
+    Spoken { id: "bs", name: "Bosanski", code: "bs", pack: &BG_SR_HR_BS_SL_MK },
+    Spoken { id: "ckb", name: "کوردی (سۆرانی)", code: "ku-Sorani", pack: &KU },
+    Spoken { id: "cs", name: "Čeština", code: "cs", pack: &PL_CS_SK },
+    Spoken { id: "da", name: "Dansk", code: "da", pack: &NL_SV_NO_DA_IS_AF },
+    Spoken { id: "de", name: "Deutsch", code: "de", pack: &FR_DE },
+    Spoken { id: "el", name: "Ελληνικά", code: "el", pack: &EL },
+    Spoken { id: "en", name: "English", code: "en", pack: &EN_RU_UK },
+    Spoken { id: "es", name: "Español", code: "es", pack: &EN_ES_IT_PT },
+    Spoken { id: "et", name: "Eesti", code: "et", pack: &HU_FI_ET },
+    Spoken { id: "fa", name: "فارسی", code: "fa", pack: &FA },
+    Spoken { id: "fi", name: "Suomi", code: "fi", pack: &HU_FI_ET },
+    Spoken { id: "fr", name: "Français", code: "fr", pack: &FR_DE },
+    Spoken { id: "gu", name: "ગુજરાતી", code: "gu", pack: &GU_BN_PA_SI_OR_AS },
+    Spoken { id: "he", name: "עברית", code: "he", pack: &HE },
+    Spoken { id: "hi", name: "हिन्दी", code: "hi", pack: &HI_MR_UR },
+    Spoken { id: "hr", name: "Hrvatski", code: "hr", pack: &BG_SR_HR_BS_SL_MK },
+    Spoken { id: "hu", name: "Magyar", code: "hu", pack: &HU_FI_ET },
+    Spoken { id: "hy", name: "Հայերեն", code: "hy", pack: &KA_HY },
+    Spoken { id: "id", name: "Bahasa Indonesia", code: "id", pack: &ID_MS },
+    Spoken { id: "is", name: "Íslenska", code: "is", pack: &NL_SV_NO_DA_IS_AF },
+    Spoken { id: "it", name: "Italiano", code: "it", pack: &EN_ES_IT_PT },
+    Spoken { id: "ja", name: "日本語", code: "ja", pack: &JA },
+    Spoken { id: "ka", name: "ქართული", code: "ka", pack: &KA_HY },
+    Spoken { id: "kk", name: "Қазақша", code: "kk", pack: &KK_KY },
+    Spoken { id: "km", name: "ខ្មែរ", code: "km", pack: &EN_KM },
+    Spoken { id: "kn", name: "ಕನ್ನಡ", code: "kn", pack: &TA_TE_KN_ML },
+    Spoken { id: "ko", name: "한국어", code: "ko", pack: &KO },
+    Spoken { id: "ku", name: "Kurdî (Kurmancî)", code: "ku-Kurmanji", pack: &KU },
+    Spoken { id: "ky", name: "Кыргызча", code: "ky", pack: &KK_KY },
+    Spoken { id: "lo", name: "ລາວ", code: "lo", pack: &TH_LO },
+    Spoken { id: "lt", name: "Lietuvių", code: "lt", pack: &LT_LV },
+    Spoken { id: "lv", name: "Latviešu", code: "lv", pack: &LT_LV },
+    Spoken { id: "mk", name: "Македонски", code: "mk", pack: &BG_SR_HR_BS_SL_MK },
+    Spoken { id: "ml", name: "മലയാളം", code: "ml", pack: &TA_TE_KN_ML },
+    Spoken { id: "mn", name: "Монгол", code: "mn", pack: &MN },
+    Spoken { id: "mr", name: "मराठी", code: "mr", pack: &HI_MR_UR },
+    Spoken { id: "ms", name: "Bahasa Melayu", code: "ms", pack: &ID_MS },
+    Spoken { id: "my", name: "မြန်မာ", code: "my", pack: &MY },
+    Spoken { id: "nb", name: "Norsk (bokmål)", code: "no-Bokmål", pack: &NL_SV_NO_DA_IS_AF },
+    Spoken { id: "nl", name: "Nederlands", code: "nl", pack: &NL_SV_NO_DA_IS_AF },
+    Spoken { id: "nn", name: "Norsk (nynorsk)", code: "no-Nynorsk", pack: &NL_SV_NO_DA_IS_AF },
+    Spoken { id: "or", name: "ଓଡ଼ିଆ", code: "or", pack: &GU_BN_PA_SI_OR_AS },
+    Spoken { id: "pa", name: "ਪੰਜਾਬੀ", code: "pa", pack: &GU_BN_PA_SI_OR_AS },
+    Spoken { id: "pl", name: "Polski", code: "pl", pack: &PL_CS_SK },
+    Spoken { id: "pt", name: "Português", code: "pt", pack: &EN_ES_IT_PT },
+    Spoken { id: "ro", name: "Română", code: "ro", pack: &RO_SQ },
+    Spoken { id: "ru", name: "Русский", code: "ru", pack: &EN_RU_UK },
+    Spoken { id: "si", name: "සිංහල", code: "si", pack: &GU_BN_PA_SI_OR_AS },
+    Spoken { id: "sk", name: "Slovenčina", code: "sk", pack: &PL_CS_SK },
+    Spoken { id: "sl", name: "Slovenščina", code: "sl", pack: &BG_SR_HR_BS_SL_MK },
+    Spoken { id: "sq", name: "Shqip", code: "sq", pack: &RO_SQ },
+    Spoken { id: "sr", name: "Српски", code: "sr", pack: &BG_SR_HR_BS_SL_MK },
+    Spoken { id: "sr-Latn", name: "Srpski", code: "sr_latn", pack: &BG_SR_HR_BS_SL_MK },
+    Spoken { id: "sv", name: "Svenska", code: "sv", pack: &NL_SV_NO_DA_IS_AF },
+    Spoken { id: "ta", name: "தமிழ்", code: "ta", pack: &TA_TE_KN_ML },
+    Spoken { id: "te", name: "తెలుగు", code: "te", pack: &TA_TE_KN_ML },
+    Spoken { id: "tg", name: "Тоҷикӣ", code: "tg", pack: &TG },
+    Spoken { id: "th", name: "ไทย", code: "th", pack: &TH_LO },
+    Spoken { id: "tk", name: "Türkmençe", code: "tk", pack: &TK },
+    Spoken { id: "tr", name: "Türkçe", code: "tr", pack: &TR_AZ },
+    Spoken { id: "tt", name: "Татарча", code: "tt", pack: &TT_BA },
+    Spoken { id: "uk", name: "Українська", code: "uk", pack: &EN_RU_UK },
+    Spoken { id: "ur", name: "اردو", code: "ur", pack: &HI_MR_UR },
+    Spoken { id: "uz-Cyrl", name: "Ўзбекча", code: "uz-Cyrl", pack: &UZ },
+    Spoken { id: "uz-Latn", name: "Oʻzbekcha", code: "uz-Latn", pack: &UZ },
+    Spoken { id: "vi", name: "Tiếng Việt", code: "vi", pack: &VI },
+    Spoken { id: "yue", name: "粵語", code: "yue", pack: &YUE },
+    Spoken { id: "zh-Hans", name: "简体中文", code: "zh-Hans", pack: &ZH },
+    Spoken { id: "zh-Hant", name: "繁體中文", code: "zh-Hant", pack: &ZH },
 ];
 
 #[cfg(test)]
@@ -205,9 +211,9 @@ mod tests {
 
     #[test]
     fn languages_are_named_once() {
-        let mut ids: Vec<_> = HEARD.iter().map(|heard| heard.id).collect();
+        let mut ids: Vec<_> = SPOKEN.iter().map(|spoken| spoken.id).collect();
         ids.dedup();
-        assert_eq!(ids.len(), HEARD.len());
+        assert_eq!(ids.len(), SPOKEN.len());
     }
 
     /// `PI_SPEECH_TINYASR`: a model folder with every pack.
@@ -216,10 +222,10 @@ mod tests {
     fn every_pack_has_its_languages() {
         needs!("PI_SPEECH_TINYASR");
         let dir = std::path::PathBuf::from(std::env::var("PI_SPEECH_TINYASR").unwrap());
-        for heard in HEARD {
-            let stt = load(&dir, heard).unwrap();
-            let text = stt.transcribe(&[0.0; 16_000], &false.into()).unwrap_or_else(|why| panic!("{}: {why}", heard.id));
-            assert_eq!(text.as_deref(), Some(""), "{}", heard.id);
+        for spoken in SPOKEN {
+            let stt = load(&dir, spoken).unwrap();
+            let text = stt.transcribe(&[0.0; 16_000], &false.into()).unwrap_or_else(|why| panic!("{}: {why}", spoken.id));
+            assert_eq!(text.as_deref(), Some(""), "{}", spoken.id);
             assert_eq!(stt.transcribe(&[0.0; 16_000], &true.into()).unwrap(), None);
         }
     }

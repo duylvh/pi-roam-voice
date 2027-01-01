@@ -103,18 +103,25 @@ fn cuts_as_the_reference() {
             let silence = case["silence"].as_f64().map_or(usual.silence, |silence| silence as f32);
             let mut segmenter = Segmenter::new(Settings { preroll_ms: case["preroll"].as_f64().unwrap() as f32, silence, linger: 0.0, ..usual });
             segmenter.follow(expected["followed"].as_array().unwrap().iter().map(|p| p.as_f64().unwrap() as f32));
-            let (mut events, mut found, mut ahead) = (vec![], vec![], None);
+            let (mut events, mut found, mut ahead, mut pieces) = (vec![], vec![], None, vec![]);
             for (index, frame) in audio.chunks(1600).enumerate() {
                 for event in segmenter.accept(frame) {
                     match event {
                         Event::Start => events.push(serde_json::json!([false, index])),
                         Event::Pause(samples) => ahead = Some(samples),
                         Event::Resume => ahead = None,
+                        Event::Piece(samples) => {
+                            assert!(ahead.take().is_none_or(|ahead| ahead == samples), "it is decoded already");
+                            pieces.extend(samples);
+                        }
                         Event::End(samples) => {
+                            let same = ahead.take().as_ref() == Some(&samples);
+                            // In pieces or not, all of it once.
+                            let samples = [std::mem::take(&mut pieces), samples].concat();
                             events.push(serde_json::json!([true, index]));
                             found.push((samples.len(), samples.iter().map(|s| s.abs() as f64).sum::<f64>()));
                             utterances += 1;
-                            known += usize::from(ahead.take() == Some(samples));
+                            known += usize::from(same);
                         }
                     }
                 }
@@ -129,6 +136,53 @@ fn cuts_as_the_reference() {
     }
     println!("{utterances} utterances, {known} known at their pause");
     assert!(known * 100 >= utterances * 95, "{known} of {utterances}");
+}
+
+/// However long somebody speaks: no end before theirs, the same pause after it, every sample once, and little of it kept.
+#[test]
+fn long_speech_ends_as_short_speech_does() {
+    // Windows of speech and silence: pauses every few seconds; 70 s without any; a cough's worth at the end.
+    let busy: Vec<(usize, usize)> = (0..40).map(|n| (90 + n * 7 % 80, 8 + n % 20)).collect();
+    let cases = [vec![(60, 0)], busy.clone(), vec![(2200, 0)], [busy, vec![(2200, 9), (12, 0)]].concat()];
+    let mut waits = vec![];
+    for pattern in cases {
+        let mut probabilities = vec![0.0; 40];
+        for (spoken, silent) in &pattern {
+            // Quieter for a moment every second and a half: where to cut when nothing else is offered.
+            probabilities.extend((0..*spoken).map(|n| if n % 47 == 46 { 0.6 } else { 0.95 }));
+            probabilities.extend(vec![0.0; *silent]);
+        }
+        let last = probabilities.len() - pattern.last().unwrap().1; // the last word's end
+        probabilities.extend(vec![0.0; 60]);
+        let audio: Vec<f32> = (0..probabilities.len() * 512).map(|n| (n % 65_536) as f32 / 65_536.0 + (n / 65_536) as f32).collect();
+        let mut segmenter = Segmenter::new(Settings::default());
+        segmenter.follow(probabilities.into_iter());
+        let (mut whole, mut ends, mut longest, mut kept) = (vec![], vec![], 0, 0);
+        for (window, sound) in audio.chunks(512).enumerate() {
+            for event in segmenter.accept(sound) {
+                match event {
+                    Event::Piece(samples) => {
+                        longest = longest.max(samples.len());
+                        whole.extend(samples);
+                    }
+                    Event::End(samples) => {
+                        longest = longest.max(samples.len());
+                        whole.extend(samples);
+                        ends.push(window - last);
+                    }
+                    _ => {}
+                }
+            }
+            kept = kept.max(segmenter.partial().map_or(0, <[f32]>::len));
+        }
+        assert_eq!(ends.len(), 1, "one utterance");
+        waits.push(ends[0]);
+        let first = (whole[0] * 65_536.0) as usize;
+        assert!(whole.iter().zip(&audio[first..]).all(|(a, b)| a == b), "contiguous");
+        assert!(whole.len() + first >= last * 512, "to the last word");
+        assert!(longest <= 28 * RATE && kept <= 34 * RATE, "{} s in a piece, {} s kept", longest / RATE, kept / RATE);
+    }
+    assert!(waits.iter().all(|wait| *wait == waits[0]), "{waits:?}");
 }
 
 #[test]
@@ -247,7 +301,7 @@ fn a_pause_knows_the_end() {
             let mut ahead = None;
             for event in run(&mut segmenter, &audio) {
                 match event {
-                    Event::Start | Event::Resume => ahead = None,
+                    Event::Start | Event::Resume | Event::Piece(_) => ahead = None,
                     Event::Pause(samples) => ahead = Some(samples),
                     Event::End(samples) => {
                         all += 1;
