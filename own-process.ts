@@ -7,6 +7,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { access, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import type { Part, PartStates } from "./contract.ts";
+import { isUsable, partsOf, together } from "./parts.ts";
 
 /** How long the server may take to listen, and to answer or end when asked. */
 const START_MS = 30_000;
@@ -137,6 +139,10 @@ type OwnOptions = {
 	readonly file: string | Download | undefined;
 	/** Its own folder: `bin/` (its copy) and `models/`. */
 	readonly folder: string;
+	/** Where the voices people make are kept: never in a folder that may be emptied. */
+	readonly voices: string;
+	/** How far each part is, told while it isn't ready. */
+	readonly onParts: (parts: PartStates) => void;
 	readonly onProgress: (progress: OwnProgress) => void;
 	readonly log: (line: string) => void;
 	readonly firstRetryMs?: number;
@@ -146,6 +152,7 @@ type OwnOptions = {
 export class OwnProcess {
 	readonly #options: OwnOptions;
 	#wanted = false;
+	#parts: readonly Part[] = [];
 	#closed = false;
 	#progress = OFF;
 	#address: OwnAddress | undefined;
@@ -169,6 +176,12 @@ export class OwnProcess {
 	/** The server's address once it can speak and listen. */
 	get address(): OwnAddress | undefined {
 		return this.#progress.phase === "ready" ? this.#address : undefined;
+	}
+
+	/** What it is to have downloaded, from now on. */
+	choose(parts: readonly Part[]): void {
+		this.#parts = parts;
+		this.#wake();
 	}
 
 	/** Starts the server, or stops it. */
@@ -273,7 +286,7 @@ export class OwnProcess {
 		const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => PASSED.test(name)));
 		if (!this.#wanted) return "not wanted";
 		const child = spawn(path, ["serve", "--with-parent", "--data", this.#modelsFolder], {
-			env: { ...env, VOICE_TOKEN: token, HOST: "127.0.0.1", PORT: "0" },
+			env: { ...env, VOICE_TOKEN: token, HOST: "127.0.0.1", PORT: "0", VOICE_FOLDER: this.#options.voices },
 			stdio: ["pipe", "pipe", "pipe"],
 			windowsHide: true,
 		});
@@ -326,41 +339,49 @@ export class OwnProcess {
 		return new Promise((_, reject) => setTimeout(() => reject(new Error(why)), ms).unref());
 	}
 
-	/** Has the models downloaded and tells how far they are, until they are there or `over`. */
+	/** Has the wanted parts downloaded and tells how far they are, until it can hear and speak, or `over`. */
 	async #models(over: () => boolean): Promise<void> {
-		let asked = false;
+		let asked = "";
 		while (this.#wanted && !over()) {
+			const wanted = this.#parts;
 			const report = await this.#ask("GET", "/models").catch((error: Error) => {
 				if (over()) return undefined;
 				throw error;
 			});
 			if (report === undefined) return;
-			const { state, done, total, error } = report;
-			if (state === "ready") return this.#say("ready");
-			if (state === "failed" && asked) {
-				this.#say("failed", { done, total, problem: error ?? "the download failed" });
+			const parts = partsOf(report);
+			this.#options.onParts(parts);
+			// Each once; what failed again only after a while, or when asked.
+			const due = wanted.filter((part) => ["missing", "failed"].includes(parts[part].state));
+			const asks = due.length > 0 && due.join() !== asked;
+			if (asks) {
+				await this.#ask("POST", "/models/download", { parts: due });
+				asked = due.join();
+			}
+			// What else is wanted goes on without it.
+			if (isUsable(parts)) return this.#say("ready");
+			const { done, total, problem } = together(parts, wanted);
+			if (!asks && due.some((part) => parts[part].state === "failed")) {
+				this.#say("failed", { done, total, problem: problem ?? "the download failed" });
 				await this.#pause(LAST_RETRY_MS);
-				asked = false;
+				asked = "";
 				continue;
 			}
 			this.#say("downloading", { done, total });
-			if (state !== "downloading") {
-				await this.#ask("POST", "/models/download");
-				asked = true;
-			}
 			await this.#pause(POLL_MS);
 		}
 	}
 
-	async #ask(method: string, path: string) {
+	async #ask(method: string, path: string, body?: unknown) {
 		const { url, token } = this.#address!;
 		const reply = await fetch(`${url}${path}`, {
 			method,
-			headers: { Authorization: `Bearer ${token}` },
+			headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+			body: body === undefined ? null : JSON.stringify(body),
 			signal: AbortSignal.timeout(ANSWER_MS),
 		});
 		if (!reply.ok) throw new Error(`the speech server answered HTTP ${reply.status}`);
-		return (await reply.json()) as { state: string; done: number; total: number; error: string | null };
+		return (await reply.json()) as unknown;
 	}
 
 	/** Ends the server: asked by closing its input, killed when it doesn't. */

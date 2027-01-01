@@ -112,10 +112,24 @@ const STOP = new Set([
 	"cancel",
 	"never mind",
 	"nevermind",
+	"dừng",
+	"dừng lại",
+	"dừng lại đi",
+	"ngừng",
+	"ngừng lại",
+	"thôi",
+	"thôi dừng lại",
+	"im lặng",
+	"im đi",
+	"hủy",
+	"huỷ",
+	"hủy đi",
+	"huỷ đi",
 ]);
 
 export function isStopCommand(text: string): boolean {
 	const normalized = text
+		.normalize("NFC")
 		.toLowerCase()
 		.replace(/[^\p{L}\p{N}\s]/gu, " ")
 		.replace(/\s+/g, " ")

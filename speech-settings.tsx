@@ -1,14 +1,11 @@
-// The Speech service's Settings part (its thing in Global, Settings → What is here): where pi-speech runs. On this
-// machine: a button that starts it the first time, saying what it downloads, then how far that is, whether it runs or
-// why it failed. On another machine: how to run it there, its address, whether its token is set with a field for a new
+// The Speech service's page. In a place's Settings: which model and voice speak there, nothing else. In Global's:
+// which model and voice speak on this Pi (`models.tsx`), and folded below,
+// where pi-speech runs: on this machine, or on another one at an address, whether its token is set with a field for a new
 // one (masked, saved on Enter or leaving it, cleared once stored: the token goes to the server once and is kept in
-// Secrets), and whether it answers, is pi-speech and new enough. Admins of Global change it (Manage); everyone else
-// reads it.
+// Secrets), and whether it answers, is pi-speech and new enough. Admins of Global change it (Manage); everyone else reads
+// it.
 
-import { Link } from "@earendil-works/elanor-react";
 import {
-	ActionRow,
-	ConfirmSheet,
 	ErrorLine,
 	PickRow,
 	RowList,
@@ -19,13 +16,14 @@ import {
 	useMessages,
 	ValueRow,
 } from "@earendil-works/pi-roam/v1/web";
-import { useState } from "react";
 import { AutosaveRow } from "./autosave-row.tsx";
 import { type OwnProgress, type SpeechKind, VoiceService } from "./contract.ts";
-import { RECOGNIZER, VOICES_LICENCE } from "./licences.ts";
 import { messages } from "./messages.ts";
+import { EndRows, Licences, MODELS_READ, Models, PlaceModels } from "./models.tsx";
+import { NoteLink } from "./note-link.tsx";
 import { useFailureText } from "./speech-failure.tsx";
 import { TroubleText } from "./trouble.tsx";
+import styles from "./voice.module.css";
 
 /** An address the service is reached at. */
 const ADDRESS = /^https?:\/\/[^\s/]+(\/\S*)?$/;
@@ -34,138 +32,86 @@ const ADDRESS = /^https?:\/\/[^\s/]+(\/\S*)?$/;
 const normalizeAddress = (text: string) => text.trim().replace(/\/+$/, "");
 
 /** What the Settings part reads (Read gives it all). */
-export const SETTINGS_READ = ["url", "tokenSet", "own", "asked", "ownProgress"] as const;
+export const SETTINGS_READ = ["url", "tokenSet", "own", "asked", "ownProgress", "global", "speaker", "ends"] as const;
 
 /** What the part reads of the service: its voices and version, or why it can't be used. */
+const SETUP_READ = [...MODELS_READ, "failure"] as const;
 const SERVICE_READ = ["voices", "failure", "version"] as const;
 
 /** How to run pi-speech on another machine. */
 const ELSEWHERE = "https://github.com/badlogic/pi-roam-voice/blob/main/speech/README.md#on-another-machine";
-
-/** The service, for what it can do. */
-const NO_READ = [] as const;
 
 /** The service's one object. */
 const NO_PARAMS = {};
 
 type Props = Pick<ThingSettingsProps<typeof SpeechKind, typeof SETTINGS_READ>, "held" | "readOnly">;
 
-/** The Settings part: where it runs, and what that place needs. */
+/** The Settings part: what speaks here, for everyone; where it runs, folded. */
 export function SpeechSettings({ held, readOnly }: Props) {
 	const { t } = useMessages(messages);
 	const manage = readOnly ? undefined : held.can.manage;
 	const { own, ownProgress } = held.data;
 	const action = useAction(manage);
-	return (
-		<>
-			<RowList data={{ "data-speech-settings": "" }}>
-				{ownProgress.supported || own ? (
-					<PickRow
-						data={{ "data-speech-where": own ? "here" : "elsewhere" }}
-						label={t("where")}
-						onPick={
-							manage && ((next) => void action.overlap((ctx) => manage.setOwn({ own: next === "here" }, ctx)))
-						}
-						options={[
-							{ value: "here", label: t("whereHere") },
-							{ value: "elsewhere", label: t("whereElsewhere") },
-						]}
-						value={own ? "here" : "elsewhere"}
-					/>
-				) : null}
-				{own ? <Here held={held} readOnly={readOnly} /> : <Elsewhere held={held} readOnly={readOnly} />}
-				{manage === undefined ? null : <RemoveModels own={own} />}
-				<ErrorLine text={action.error} />
-			</RowList>
-			<RowNote data={{ "data-speech-licences": "" }}>
-				{t("licenceTerms")} <NoteLink href={VOICES_LICENCE}>{t("licenceVoices")}</NoteLink>
-				{" · "}
-				<NoteLink href={RECOGNIZER}>{t("licenceRecognizer")}</NoteLink>
-			</RowNote>
-		</>
-	);
-}
-
-/** A link within a note, as small as its text. */
-function NoteLink({ href, children }: { readonly href: string; readonly children: string }) {
-	return (
-		<Link href={href} rel="noopener noreferrer" style={{ fontSize: "inherit" }} target="_blank">
-			{children}
-		</Link>
-	);
-}
-
-/** On this machine: the button that starts it the first time, then what it is doing. */
-function Here({ held, readOnly }: Props) {
-	const { t } = useMessages(messages);
-	const manage = readOnly ? undefined : held.can.manage;
-	const { asked, ownProgress } = held.data;
-	const service = useHeld(VoiceService, NO_PARAMS, NO_READ);
-	const voice = service.kind === "ready" ? service.held : undefined;
-	const action = useAction(voice);
-	const state = useOwnState(ownProgress);
-	if (asked)
+	const failureText = useFailureText();
+	const service = useHeld(VoiceService, NO_PARAMS, SETUP_READ);
+	const known = service.kind === "ready" ? service.held : undefined;
+	const why = failureText(known?.data.failure);
+	// Read at a place it comes down to, Global's shows only what speaks there.
+	if (!held.data.global || readOnly)
 		return (
-			<>
-				<ValueRow data={{ "data-speech-own": ownProgress.phase }} label={t("ownState")} value={state} />
-				{ownProgress.problem === null ? null : (
-					<RowNote>
-						<TroubleText problem={ownProgress.problem} />
-					</RowNote>
-				)}
-				{ownProgress.phase === "ready" ? <ServerRow /> : null}
-			</>
+			<div className={styles.page} data-speech-settings="place">
+				{known === undefined ? null : <PlaceModels choose={manage} held={held} service={known} />}
+			</div>
 		);
 	return (
-		<>
-			<ValueRow data={{ "data-speech-own": "unasked" }} label={t("ownState")} value={t("ownUnasked")} />
-			<RowNote>{t("setUpHint")}</RowNote>
-			{manage === undefined || voice === undefined ? null : (
-				<ActionRow
-					data={{ "data-speech-set-up": "" }}
-					disabled={action.pending}
-					label={t("setUp")}
-					onChoose={() => void action.overlap((ctx) => voice.plain.setUp(ctx))}
-				/>
-			)}
-			<ErrorLine text={action.error} />
-		</>
+		<div className={styles.page} data-speech-settings="">
+			{own ? null : <ErrorLine text={why} />}
+			{known === undefined ? null : <Models choose={manage} service={known} />}
+			{known?.data.setup.state === "ready" ? <EndRows choose={manage} ends={held.data.ends} /> : null}
+			<details className={styles.technical} data-speech-technical="" open={!own && why !== undefined}>
+				<summary>{t("technical")}</summary>
+				<RowList>
+					{ownProgress.supported || own ? (
+						<PickRow
+							data={{ "data-speech-where": own ? "here" : "elsewhere" }}
+							label={t("where")}
+							onPick={
+								manage && ((next) => void action.overlap((ctx) => manage.setOwn({ own: next === "here" }, ctx)))
+							}
+							options={[
+								{ value: "here", label: t("whereHere") },
+								{ value: "elsewhere", label: t("whereElsewhere") },
+							]}
+							value={own ? "here" : "elsewhere"}
+						/>
+					) : null}
+					{own ? <Here held={held} /> : <Elsewhere held={held} readOnly={readOnly} />}
+					<ErrorLine text={action.error} />
+				</RowList>
+				<Licences />
+			</details>
+		</div>
 	);
 }
 
-/** What the row reads of the service: what its models take, and whether it is still at work on them. */
-const STORED_READ = ["stored", "setup"] as const;
-
-/** The row that takes the downloaded models away, where some are; asked first. */
-function RemoveModels({ own }: { readonly own: boolean }) {
+/** On this machine: what its server is doing. */
+function Here({ held }: Pick<Props, "held">) {
 	const { t } = useMessages(messages);
-	const [asking, setAsking] = useState(false);
-	const service = useHeld(VoiceService, NO_PARAMS, STORED_READ);
-	if (service.kind !== "ready") return null;
-	const { stored, setup } = service.held.data;
-	if (stored === 0 && !asking) return null;
-	const busy = setup.state === "downloading" || setup.state === "starting";
-	const gigabytes = (stored / 1e9).toFixed(1);
+	const { asked, ownProgress } = held.data;
+	const state = useOwnState(ownProgress);
 	return (
 		<>
-			<ActionRow
-				danger
-				data={{ "data-speech-remove": busy ? "busy" : "" }}
-				disabled={busy}
-				label={t("remove")}
-				onChoose={() => setAsking(true)}
+			<ValueRow
+				data={{ "data-speech-own": asked ? ownProgress.phase : "unasked" }}
+				label={t("ownState")}
+				value={asked ? state : t("ownUnasked")}
 			/>
-			{busy ? <RowNote>{t("removeBusy")}</RowNote> : null}
-			{asking ? (
-				<ConfirmSheet
-					act={t("removeAct")}
-					data={{ "data-speech-remove-sheet": "" }}
-					onClose={() => setAsking(false)}
-					onConfirm={(ctx) => service.held.plain.removeModels(ctx)}
-					text={own ? t("removeText", gigabytes) : t("removeTextElsewhere", gigabytes)}
-					title={t("removeTitle")}
-				/>
-			) : null}
+			{!asked || ownProgress.problem === null ? null : (
+				<RowNote>
+					<TroubleText problem={ownProgress.problem} />
+				</RowNote>
+			)}
+			{ownProgress.phase === "ready" ? <ServerRow /> : null}
 		</>
 	);
 }
